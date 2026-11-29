@@ -328,10 +328,19 @@ export function OcrProgressStrip({
 
   if (completedRuns.length === 0 && needsScanOcr) {
     if (onStartCalibration && activeView === "review") {
+      const coverage = computeBookOcrCoverage(book, runs);
+      const firstScanned = pages.find((p) => p.page_kind !== "digital_text")?.page_number ?? null;
       return (
         <CalibrationSetupPanel
           book={book}
-          initialStartPage={calibration?.calibration_start_page ?? book.calibration_start_page ?? 1}
+          coveredRangeLabel={coverage.coveredRangeLabel}
+          nextUncoveredPage={coverage.hasAnyOcr ? coverage.nextStartPage : null}
+          firstScannedPage={firstScanned}
+          initialStartPage={
+            coverage.hasAnyOcr
+              ? coverage.nextStartPage
+              : (calibration?.calibration_start_page ?? book.calibration_start_page ?? 1)
+          }
           initialCalibrationPages={
             calibration?.calibration_page_count ?? book.calibration_page_count ?? Math.min(5, book.page_count)
           }
@@ -479,7 +488,16 @@ export function OcrProgressStrip({
   const coverage = computeBookOcrCoverage(book, runs);
   if (coverage.isPartialCoverage && needsScanOcr) {
     const sampleReviewed = approvedCount >= coverage.coveredPagesCount;
-    const rangeStr = `${coverage.nextStartPage}–${coverage.nextEndPage}`;
+    const effectiveRemStart =
+      calibration?.remaining_start_page != null
+        ? Math.max(coverage.nextStartPage, calibration.remaining_start_page)
+        : coverage.nextStartPage;
+    const effectiveRemEnd = calibration?.remaining_end_page ?? coverage.nextEndPage;
+    const effectiveRemCount =
+      effectiveRemEnd >= effectiveRemStart
+        ? Math.min(coverage.remainingPagesCount, effectiveRemEnd - effectiveRemStart + 1)
+        : 0;
+    const rangeStr = `${effectiveRemStart}–${effectiveRemEnd}`;
     return (
       <section className="ocr-strip warn" aria-label="Continue OCR on remaining book pages">
         <div className="ocr-strip-top">
@@ -490,7 +508,7 @@ export function OcrProgressStrip({
                 {coverage.totalPages})
               </span>
               <span className="metric-chip">
-                <strong>{coverage.remainingPagesCount}</strong> remaining
+                <strong>{effectiveRemCount}</strong> remaining
               </span>
               {approvedCount > 0 && (
                 <span className="metric-chip">
@@ -511,7 +529,7 @@ export function OcrProgressStrip({
                   type="button"
                   className="primary btn-compact"
                   onClick={() =>
-                    void onContinueRemaining(coverage.nextStartPage, coverage.nextEndPage, false)
+                    void onContinueRemaining(effectiveRemStart, effectiveRemEnd, false)
                   }
                 >
                   ▶ Continue Remaining (Pages {rangeStr})
@@ -521,7 +539,7 @@ export function OcrProgressStrip({
                   className="btn-compact"
                   title="Run fast Tesseract 5 Telugu draft (~0.4s/page) on remaining pages"
                   onClick={() =>
-                    void onContinueRemaining(coverage.nextStartPage, coverage.nextEndPage, true)
+                    void onContinueRemaining(effectiveRemStart, effectiveRemEnd, true)
                   }
                 >
                   ⚡ Fast Draft ({rangeStr})

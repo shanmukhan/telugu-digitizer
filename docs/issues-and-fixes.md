@@ -266,3 +266,34 @@ All colours are CSS custom properties in `:root` of `frontend/src/styles/app.css
    - Upgraded `_collect_export_pages` in `src/services/export_service.py` so default full-book exports (`primary_run_id=None`) stitch blocks per page across all usable runs while prioritizing human-approved/edited blocks — preserving approved Pages 1–5 edits seamlessly when continuing Pages 6–406 in a second run.
    - Added regression tests in `tests/test_phase5_export.py`, `tests/test_lexicon_and_autocorrect.py`, `frontend/src/components/OcrStatusBar.test.tsx`, and `frontend/src/components/RedesignComponents.test.tsx`.
 
+---
+
+## 13. 2026-11-29 — Calibration Drawer Stuck on `PDF Pages 1–5`, Contradictory Remaining Ranges (`6–406` vs `16–406`), and False "Untouched Front Matter" Labels
+
+### Symptom
+1. On *Amuktamalyada Vo.1* (406 pages: Page 1 is a born-digital DLI barcode cover page, Pages 2–5 were approved from an initial `1–5` test run, and Pages 6–16 already had extracted `OCRBlock`s from a paused continuation run), opening **OCR Engines & Runs** displayed **`PDF Starting Page: 1`**, **`Calibration Pages: 5`**, and **`▶ Start Calibration OCR (PDF Pages 1–5)`** at the top of the drawer — even though the top workspace banner already showed `✓ Pages 1–15 OCR'd` and `▶ Continue Remaining (Pages 16–406)`.
+2. A first-pass fix (`5d43eec`) inferred legacy `1–5` calibration on the backend and advanced `initialStartPage`, but introduced or left four subtle follow-up bugs caught during pre-push audit:
+   - **Contradictory remaining ranges in the same card:** `get_book_calibration_status()` always set `remaining_start_page = cal_range_end + 1` (`6`), so the drawer showed `391 remaining (PDF 16–406)` next to **`✨ Apply Calibration & Continue (PDF 6–406)`** and **`⚡ Fast Draft Remaining (16–406)`**, and `start_remaining_pages_ocr()` re-ran OCR on already-OCR'd pages `6–16`.
+   - **False "untouched (front matter)" label:** Advancing `CalibrationSetupPanel` to `initialStartPage = 16` caused `skippedFrontCount = parsedStart - 1` to display `PDF pages 1–15 untouched (front matter)` even though pages `1–15` were already OCR'd and approved.
+   - **Learning bypassed on top-bar Continue:** Clicking `▶ Continue Remaining` on `OcrProgressStrip` called `POST /api/v1/books/{id}/ocr-runs` with `apply_calibration_corrections=False`, omitting learned word rules.
+   - **Drawer polish regressions:** Undefined `.drawer-section-highlight` CSS class, duplicate `✨ Re-apply Rules` buttons, duplicate stacked headings, and a stale `5-Page Accuracy Test (Pages 1–5)` preset on partially-OCR'd books.
+
+### Root Causes
+- `OcrRunnerDrawer.tsx` initialized `CalibrationSetupPanel` with `calibration?.calibration_start_page ?? book.calibration_start_page ?? 1`, ignoring `coverage.nextStartPage`.
+- `src/services/calibration_service.py` calculated `remaining_start_page` purely arithmetically (`cal_range_end + 1`) without checking actual persisted `OCRBlock` + `digital_text` page coverage, and counted `skipped_front_pages_count` as `start_page - 1` without excluding already-OCR'd or reviewed pages.
+- `reapply_calibration_rules_to_unreviewed_pages()` only queried `page_number >= book.calibration_start_page`, which would skip earlier unreviewed pages if a user ran a later calibration batch.
+- `OCRRunCreateRequest` did not expose `apply_calibration_corrections`.
+
+### Permanent Fixes Implemented
+- **Coverage-aware backend calibration status & continuation (`src/services/calibration_service.py`, `src/api/schemas.py`, `src/api/routes.py`):**
+  - Extracted shared `_infer_initial_calibration_from_runs()` and added `_first_uncovered_page_in_range()` querying persisted `OCRBlock` + `digital_text` pages so `remaining_start_page`, `remaining_pages_count`, and `start_remaining_pages_ocr()` automatically advance past already-OCR'd pages (e.g., jumping straight to Page `17` when Pages `2–16` already have blocks) unless `force_rerun=True`.
+  - Added optional `start_page` to `CalibrationProcessRemainingRequest` and `apply_calibration_corrections` to `OCRRunCreateRequest` so both top-bar and drawer continuation runs apply learned rules without reprocessing completed pages.
+  - Updated `skipped_front_pages_count` to count only genuinely untouched pages before `start_page` (excluding OCR'd/approved pages) and updated `reapply_calibration_rules_to_unreviewed_pages()` to scan all unreviewed OCR'd pages in `1..end_p`.
+- **Consistent drawer & calibration panel UX (`frontend/src/components/OcrRunnerDrawer.tsx`, `CalibrationSetupPanel.tsx`, `OcrStatusBar.tsx`, `App.tsx`, `client.ts`, `styles/app.css`):**
+  - Unified `effectiveRemStart = Math.max(coverage.nextStartPage, calibration?.remaining_start_page ?? coverage.nextStartPage)` across `OcrStatusBar` and `OcrRunnerDrawer` so every badge and CTA agrees on the exact remaining range.
+  - Styled `.drawer-section-highlight` and `.drawer-collapsible` in `app.css`; put **Continue OCR on Remaining Pages** at the top of the drawer, collapsed **🎯 Calibrate Additional Batch (Next: PDF X–Y)** behind `<details>` on partially-OCR'd books, removed duplicate `Re-apply` buttons and stale `Pages 1–5` test presets.
+  - Updated `CalibrationSetupPanel` to display `Already OCR'd: PDF pages ... (preserved)` instead of `"untouched (front matter)"` when `coveredRangeLabel` is present, added quick-jump buttons (`Next Un-OCR'd`, `Page 1`), and added a born-digital cover/metadata preview hint when PDF Page 1 is `digital_text` (`firstScannedPage > 1`).
+- **Regression tests:**
+  - `tests/test_calibration_and_word_memory.py` (`test_inferred_calibration_and_remaining_start_skips_already_ocred_pages`)
+  - `frontend/src/components/CalibrationAndSwitchBook.test.tsx` (uncovered-page advance + no false front-matter label + digital cover hint + `OcrRunnerDrawer` consistent range & single Re-apply test)
+

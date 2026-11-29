@@ -29,8 +29,10 @@ Because a printed Telugu book shares a consistent typeface, scan quality, and sp
    - Every edit extracts clean **word-level** rules into `correction_memory`.
 5. **Apply Calibration & Process Remaining Pages** (`POST /api/v1/books/{book_id}/calibration/process-remaining`):
    - Consolidates all approved calibration edits into book-specific word rules (`scope="book_only"`) and extracts recurring character/diacritic confusion patterns observed across >= 2 distinct calibrated words.
-   - Runs OCR strictly on the remaining pages (`calibration_range_end + 1 .. book_end_page`) — never reprocessing calibration pages or untouched front-matter pages.
+   - Runs OCR strictly on the remaining **uncovered** pages (automatically advancing past already-OCR'd pages when `force_rerun=false`, or starting at an explicit `start_page` override) — never reprocessing calibration pages, already-OCR'd partial-continuation pages, or untouched front-matter pages.
    - As each remaining page completes OCR, learned rules are safely applied as append-only `ReviewEdit(action="auto_applied")` rows while `ocr_blocks.raw_text` remains **100% immutable**.
+   - Standard continuation runs (`POST /api/v1/books/{book_id}/ocr-runs`) also support `apply_calibration_corrections=true`, enabled automatically when continuing remaining pages from the top banner or drawer on a book with learned rules.
+   - Legacy books whose initial `1–5` (or `1–10`) test run predated calibration are inferred automatically in `GET /api/v1/books/{book_id}/calibration`; in the OCR drawer, **Continue OCR on Remaining Pages** is highlighted at the top and any secondary calibration batch collapses cleanly with its starting page pre-advanced to the next un-OCR'd page (and already-OCR'd earlier pages clearly labeled as preserved rather than untouched front matter).
 6. **Review Auto-Applied Fixes**:
    - Auto-applied lines are flagged with `⚡ Auto-Applied (Calibration)` showing exact word diffs (`incorrect → corrected`).
    - Reviewers can **✓ Approve Fix** (reinforcing positive evidence), **↩ Revert** to raw OCR, or **✕ Revert & Reject Rule** (restoring raw OCR and recording negative evidence on the triggering rule).

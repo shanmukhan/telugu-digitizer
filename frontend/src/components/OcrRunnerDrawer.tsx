@@ -85,6 +85,23 @@ export function OcrRunnerDrawer({
   const resumableRuns = runs.filter((r) => r.status === "partial" || r.status === "failed");
   const completedRuns = runs.filter((r) => r.status === "completed");
   const coverage = computeBookOcrCoverage(book, runs);
+  const effectiveRemStart =
+    calibration?.remaining_start_page != null
+      ? Math.max(coverage.nextStartPage, calibration.remaining_start_page)
+      : coverage.nextStartPage;
+  const effectiveRemEnd = calibration?.remaining_end_page ?? coverage.nextEndPage;
+  const effectiveRemCount =
+    effectiveRemEnd >= effectiveRemStart
+      ? Math.min(coverage.remainingPagesCount, effectiveRemEnd - effectiveRemStart + 1)
+      : 0;
+  const nextBatchStart = coverage.isPartialCoverage
+    ? effectiveRemStart
+    : (calibration?.calibration_start_page ?? book.calibration_start_page ?? 1);
+  const nextBatchCount = Math.min(
+    calibration?.calibration_page_count ?? book.calibration_page_count ?? 5,
+    Math.max(1, book.page_count - nextBatchStart + 1),
+  );
+  const nextBatchEnd = Math.min(book.page_count, nextBatchStart + nextBatchCount - 1);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -206,135 +223,195 @@ export function OcrRunnerDrawer({
           </section>
         )}
 
-        {onStartCalibration && (
-          <section className="drawer-section" aria-label="Calibration batch setup">
-            <CalibrationSetupPanel
-              book={book}
-              compact
-              disabled={isOcrRunning || (!usePaddle && !useTesseract)}
-              initialStartPage={calibration?.calibration_start_page ?? book.calibration_start_page ?? 1}
-              initialCalibrationPages={
-                calibration?.calibration_page_count ??
-                book.calibration_page_count ??
-                Math.min(5, book.page_count)
-              }
-              initialEndPage={calibration?.book_end_page ?? book.calibration_end_page ?? book.page_count}
-              onStartCalibration={async (cfg) => {
-                await onStartCalibration(cfg);
-                onClose();
-              }}
-            />
-          </section>
-        )}
-
-        <section className="drawer-section" aria-label="Quick OCR presets">
-          <h2 className="drawer-section-title">Quick Presets</h2>
-          <div className="preset-grid">
-            {calibration &&
+        {coverage.isPartialCoverage && effectiveRemCount > 0 && (
+          <section className="drawer-section drawer-section-highlight" aria-label="Continue OCR">
+            <h2 className="drawer-section-title">Continue OCR on Remaining Pages</h2>
+            <div className="badge-row" style={{ marginBottom: "0.4rem" }}>
+              <span className="pill-tag info">
+                ✓ Pages {coverage.coveredRangeLabel} OCR&apos;d ({coverage.coveredPagesCount}/{coverage.totalPages})
+              </span>
+              <span className="metric-chip">
+                <strong>{effectiveRemCount}</strong> remaining (PDF {effectiveRemStart}–{effectiveRemEnd})
+              </span>
+            </div>
+            <p className="hint-text" style={{ margin: "0 0 0.75rem" }}>
+              Ready to process the rest of the book? Continue with your selected engines — your approved edits on Pages {coverage.coveredRangeLabel} are preserved.
+            </p>
+            <div className="badge-row">
+              {calibration &&
               calibration.calibration_start_page !== null &&
-              calibration.remaining_pages_count > 0 &&
-              onProcessRemainingWithCalibration && (
+              onProcessRemainingWithCalibration ? (
                 <button
                   type="button"
-                  className="preset-card preset-card-highlight"
+                  className="primary"
                   disabled={isOcrRunning || (!usePaddle && !useTesseract)}
                   onClick={async () => {
                     await onProcessRemainingWithCalibration(false);
                     onClose();
                   }}
                 >
-                  <strong>
-                    ✨ Apply Calibration &amp; Process Remaining (PDF{" "}
-                    {calibration.remaining_start_page}–{calibration.remaining_end_page})
-                  </strong>
+                  ✨ Apply Calibration &amp; Continue (PDF {effectiveRemStart}–{effectiveRemEnd})
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={isOcrRunning || (!usePaddle && !useTesseract)}
+                  onClick={async () => {
+                    await onStartOcr("remaining");
+                    onClose();
+                  }}
+                >
+                  ▶ Continue Remaining Pages ({effectiveRemStart}–{effectiveRemEnd})
+                </button>
+              )}
+              {tesseractAvailable && (
+                <button
+                  type="button"
+                  disabled={isOcrRunning}
+                  onClick={async () => {
+                    if (
+                      calibration &&
+                      calibration.calibration_start_page !== null &&
+                      onProcessRemainingWithCalibration
+                    ) {
+                      await onProcessRemainingWithCalibration(true);
+                    } else {
+                      await onStartOcr("quick_tesseract");
+                    }
+                    onClose();
+                  }}
+                >
+                  ⚡ Fast Draft Remaining ({effectiveRemStart}–{effectiveRemEnd})
+                </button>
+              )}
+              {onReapplyCalibrationRules && completedRuns.length > 0 && (
+                <button
+                  type="button"
+                  className="btn-compact"
+                  disabled={isOcrRunning}
+                  title="Apply newly discovered word-level rules across already-OCR'd unreviewed pages"
+                  onClick={async () => {
+                    await onReapplyCalibrationRules();
+                    onClose();
+                  }}
+                >
+                  ✨ Re-apply Rules ({calibration?.learned_word_rules_count ?? 0})
+                </button>
+              )}
+            </div>
+          </section>
+        )}
+
+        {onStartCalibration && (
+          <section className="drawer-section" aria-label="Calibration batch setup">
+            {coverage.isPartialCoverage ? (
+              <details className="drawer-collapsible">
+                <summary>
+                  <span>
+                    🎯 Calibrate Additional Batch (Next: PDF {nextBatchStart}–{nextBatchEnd})
+                  </span>
+                  <span className="hint-text">Expand</span>
+                </summary>
+                <CalibrationSetupPanel
+                  book={book}
+                  compact
+                  disabled={isOcrRunning || (!usePaddle && !useTesseract)}
+                  coveredRangeLabel={coverage.coveredRangeLabel}
+                  nextUncoveredPage={effectiveRemStart}
+                  initialStartPage={nextBatchStart}
+                  initialCalibrationPages={nextBatchCount}
+                  initialEndPage={calibration?.book_end_page ?? book.calibration_end_page ?? book.page_count}
+                  onStartCalibration={async (cfg) => {
+                    await onStartCalibration(cfg);
+                    onClose();
+                  }}
+                />
+              </details>
+            ) : (
+              <CalibrationSetupPanel
+                book={book}
+                compact
+                disabled={isOcrRunning || (!usePaddle && !useTesseract)}
+                coveredRangeLabel={coverage.coveredRangeLabel}
+                nextUncoveredPage={null}
+                initialStartPage={nextBatchStart}
+                initialCalibrationPages={nextBatchCount}
+                initialEndPage={calibration?.book_end_page ?? book.calibration_end_page ?? book.page_count}
+                onStartCalibration={async (cfg) => {
+                  await onStartCalibration(cfg);
+                  onClose();
+                }}
+              />
+            )}
+          </section>
+        )}
+
+        {(!coverage.isPartialCoverage ||
+          (!coverage.hasAnyOcr && (paddleAvailable || tesseractAvailable))) && (
+          <section className="drawer-section" aria-label="Quick OCR presets">
+            <h2 className="drawer-section-title">Quick Presets</h2>
+            <div className="preset-grid">
+              {!coverage.isPartialCoverage &&
+                onReapplyCalibrationRules &&
+                completedRuns.length > 0 && (
+                  <button
+                    type="button"
+                    className="preset-card"
+                    disabled={isOcrRunning}
+                    onClick={async () => {
+                      await onReapplyCalibrationRules();
+                      onClose();
+                    }}
+                  >
+                    <strong>✨ Re-apply Learned Rules to Unreviewed Pages</strong>
+                    <span className="hint-text">
+                      Apply newly discovered word-level rules (
+                      {calibration?.learned_word_rules_count ?? 0} book rules + global memory) across
+                      already-OCR&apos;d unreviewed pages. Approved pages, manual edits, and raw OCR
+                      are never overwritten.
+                    </span>
+                  </button>
+                )}
+
+              {!coverage.isPartialCoverage && (
+                <button
+                  type="button"
+                  className="preset-card"
+                  disabled={isOcrRunning || !tesseractAvailable}
+                  onClick={async () => {
+                    await onStartOcr("quick_tesseract");
+                    onClose();
+                  }}
+                >
+                  <strong>⚡ Quick Full-Book Draft</strong>
                   <span className="hint-text">
-                    Process {calibration.remaining_pages_count} remaining page(s) using{" "}
-                    {calibration.learned_word_rules_count} learned word correction(s) while
-                    preserving raw OCR and calibration edits.
+                    Tesseract 5 Telugu (~0.4s/page CPU) across all {book.page_count} pages for fast
+                    proofreading.
                   </span>
                 </button>
               )}
 
-            {onReapplyCalibrationRules && completedRuns.length > 0 && (
-              <button
-                type="button"
-                className="preset-card"
-                disabled={isOcrRunning}
-                onClick={async () => {
-                  await onReapplyCalibrationRules();
-                  onClose();
-                }}
-              >
-                <strong>✨ Re-apply Learned Rules to Unreviewed Pages</strong>
-                <span className="hint-text">
-                  Apply newly discovered word-level rules ({calibration?.learned_word_rules_count ?? 0}{" "}
-                  book rules + global memory) across already-OCR&apos;d unreviewed pages. Approved
-                  pages, manual edits, and raw OCR are never overwritten.
-                </span>
-              </button>
-            )}
-
-            {coverage.isPartialCoverage && !calibration?.calibration_start_page && (
-              <button
-                type="button"
-                className="preset-card preset-card-highlight"
-                disabled={isOcrRunning || (!usePaddle && !useTesseract)}
-                onClick={async () => {
-                  await onStartOcr("remaining");
-                  onClose();
-                }}
-              >
-                <strong>
-                  ▶ Continue Remaining Pages ({coverage.nextStartPage}–{coverage.nextEndPage})
-                </strong>
-                <span className="hint-text">
-                  Process the remaining {coverage.remainingPagesCount} page(s) with your selected
-                  engines. Approved edits on Pages {coverage.coveredRangeLabel} are preserved for
-                  review and export.
-                </span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              className="preset-card"
-              disabled={isOcrRunning || !tesseractAvailable}
-              onClick={async () => {
-                await onStartOcr("quick_tesseract");
-                onClose();
-              }}
-            >
-              <strong>
-                ⚡{" "}
-                {coverage.isPartialCoverage
-                  ? `Fast Draft Remaining (${coverage.nextStartPage}–${coverage.nextEndPage})`
-                  : "Quick Full-Book Draft"}
-              </strong>
-              <span className="hint-text">
-                Tesseract 5 Telugu (~0.4s/page CPU) across{" "}
-                {coverage.isPartialCoverage
-                  ? `remaining ${coverage.remainingPagesCount} pages`
-                  : `all ${book.page_count} pages`}{" "}
-                for fast proofreading.
-              </span>
-            </button>
-
-            <button
-              type="button"
-              className="preset-card"
-              disabled={isOcrRunning || (!paddleAvailable && !tesseractAvailable)}
-              onClick={async () => {
-                await onStartOcr("sample_5");
-                onClose();
-              }}
-            >
-              <strong>🔎 5-Page Accuracy Test</strong>
-              <span className="hint-text">
-                Run selected engines on Pages 1–{Math.min(5, book.page_count)} to preview Telugu accuracy first.
-              </span>
-            </button>
-          </div>
-        </section>
+              {!coverage.hasAnyOcr && (
+                <button
+                  type="button"
+                  className="preset-card"
+                  disabled={isOcrRunning || (!paddleAvailable && !tesseractAvailable)}
+                  onClick={async () => {
+                    await onStartOcr("sample_5");
+                    onClose();
+                  }}
+                >
+                  <strong>🔎 5-Page Accuracy Test</strong>
+                  <span className="hint-text">
+                    Run selected engines on Pages 1–{Math.min(5, book.page_count)} to preview Telugu
+                    accuracy first.
+                  </span>
+                </button>
+              )}
+            </div>
+          </section>
+        )}
 
         <section className="drawer-section" aria-label="Custom OCR configuration">
           <h2 className="drawer-section-title">Custom Run Configuration</h2>

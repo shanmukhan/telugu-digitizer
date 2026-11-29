@@ -713,6 +713,14 @@ export function App() {
           : { start: startVal, end: endVal };
     }
 
+    const shouldApplyLearnedRules =
+      (preset === "remaining" ||
+        (preset === "quick_tesseract" && Boolean(bookOcrCoverage?.isPartialCoverage))) &&
+      Boolean(
+        (calibration?.learned_word_rules_count ?? 0) > 0 ||
+          calibration?.calibration_start_page !== null,
+      );
+
     try {
       const created = await startOcrRun(selectedBookId, engines, {
         pageRange,
@@ -720,6 +728,7 @@ export function App() {
         preprocessingProfile: ocrPreprocessing !== "none" ? ocrPreprocessing : undefined,
         forceRerun: ocrForceRerun || undefined,
         includeDigitalTextPages: ocrIncludeDigital ? true : undefined,
+        applyCalibrationCorrections: shouldApplyLearnedRules ? true : undefined,
       });
       // Reset explicit primary run selection so every page automatically displays its populated run.
       setSelectedPrimaryRunId(null);
@@ -824,7 +833,15 @@ export function App() {
       return;
     }
     try {
+      const effectiveRemStart =
+        bookOcrCoverage?.isPartialCoverage
+          ? Math.max(
+              bookOcrCoverage.nextStartPage,
+              calibration?.remaining_start_page ?? bookOcrCoverage.nextStartPage,
+            )
+          : calibration?.remaining_start_page ?? undefined;
       const created = await processRemainingPages(selectedBookId, {
+        startPage: effectiveRemStart,
         engines,
         renderDpi: ocrRenderDpi,
         preprocessingProfile: ocrPreprocessing,

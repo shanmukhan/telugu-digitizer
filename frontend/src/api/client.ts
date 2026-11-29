@@ -141,6 +141,7 @@ export async function completeBookCalibration(bookId: string): Promise<BookCalib
 export async function processRemainingPages(
   bookId: string,
   payload: {
+    startPage?: number;
     engines: string[];
     renderDpi?: number;
     preprocessingProfile?: "none" | "deskew" | "contrast_clahe" | "textured_bold";
@@ -150,20 +151,24 @@ export async function processRemainingPages(
     applyCalibrationCorrections?: boolean;
   },
 ): Promise<CalibrationRunResult> {
+  const body: Record<string, unknown> = {
+    engines: payload.engines,
+    render_dpi: payload.renderDpi ?? 300,
+    preprocessing_profile: payload.preprocessingProfile ?? "none",
+    tesseract_psm: payload.tesseractPsm ?? 6,
+    include_digital_text_pages: payload.includeDigitalTextPages ?? false,
+    force_rerun: payload.forceRerun ?? false,
+    apply_calibration_corrections: payload.applyCalibrationCorrections ?? true,
+  };
+  if (payload.startPage !== undefined) {
+    body.start_page = payload.startPage;
+  }
   return requestJson<CalibrationRunResult>(
     `/api/v1/books/${bookId}/calibration/process-remaining`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        engines: payload.engines,
-        render_dpi: payload.renderDpi ?? 300,
-        preprocessing_profile: payload.preprocessingProfile ?? "none",
-        tesseract_psm: payload.tesseractPsm ?? 6,
-        include_digital_text_pages: payload.includeDigitalTextPages ?? false,
-        force_rerun: payload.forceRerun ?? false,
-        apply_calibration_corrections: payload.applyCalibrationCorrections ?? true,
-      }),
+      body: JSON.stringify(body),
     },
   );
 }
@@ -253,6 +258,7 @@ export async function startOcrRun(
     preprocessingProfile?: "none" | "deskew" | "contrast_clahe" | "textured_bold";
     tesseractPsm?: number;
     includeDigitalTextPages?: boolean;
+    applyCalibrationCorrections?: boolean;
   },
 ): Promise<OCRRunCreateResult> {
   const body: Record<string, unknown> = {
@@ -267,6 +273,9 @@ export async function startOcrRun(
   }
   if (options?.includeDigitalTextPages !== undefined) {
     body.include_digital_text_pages = options.includeDigitalTextPages;
+  }
+  if (options?.applyCalibrationCorrections !== undefined) {
+    body.apply_calibration_corrections = options.applyCalibrationCorrections;
   }
   return requestJson<OCRRunCreateResult>(`/api/v1/books/${bookId}/ocr-runs`, {
     method: "POST",

@@ -170,6 +170,72 @@ def extract_recurring_char_patterns(
     return patterns
 
 
+def _infer_initial_calibration_from_runs(
+    runs: list[OCRRun],
+) -> tuple[int | None, int | None]:
+    """Infer an initial 1..N (N <= 10) sample/test run as a legacy calibration batch."""
+    for r in reversed(runs):
+        if r.status not in ("completed", "partial"):
+            continue
+        cfg = r.config or {}
+        cfg_start = cfg.get("start_page")
+        cfg_end = cfg.get("end_page")
+        if (
+            isinstance(cfg_start, int)
+            and isinstance(cfg_end, int)
+            and cfg_start == 1
+            and 1 <= cfg_end <= 10
+        ):
+            return cfg_start, cfg_end - cfg_start + 1
+    return None, None
+
+
+def _first_uncovered_page_in_range(
+    db: Session,
+    book_id: uuid.UUID,
+    range_start: int,
+    range_end: int,
+) -> tuple[int | None, int]:
+    """Find the first page in [range_start, range_end] without OCR blocks (or digital text).
+
+    Returns ``(first_uncovered_page, uncovered_count)``. When no pages in the range
+    have been OCR'd yet, returns ``(range_start, range_end - range_start + 1)``.
+    """
+    if range_start > range_end:
+        return None, 0
+
+    ocred_pages = set(
+        db.scalars(
+            select(BookPage.page_number)
+            .join(OCRBlock, OCRBlock.book_page_id == BookPage.id)
+            .where(
+                BookPage.book_id == book_id,
+                BookPage.page_number >= range_start,
+                BookPage.page_number <= range_end,
+            )
+            .distinct()
+        ).all()
+    )
+    if not ocred_pages:
+        return range_start, range_end - range_start + 1
+
+    digital_pages = set(
+        db.scalars(
+            select(BookPage.page_number).where(
+                BookPage.book_id == book_id,
+                BookPage.page_number >= range_start,
+                BookPage.page_number <= range_end,
+                BookPage.page_kind == "digital_text",
+            )
+        ).all()
+    )
+    covered = ocred_pages | digital_pages
+    uncovered = [p for p in range(range_start, range_end + 1) if p not in covered]
+    if not uncovered:
+        return None, 0
+    return uncovered[0], len(uncovered)
+
+
 def derive_book_processing_state(
     db: Session,
     book: Book,
@@ -226,9 +292,14 @@ def derive_book_processing_state(
             return "calibration_pending"
         return "uploaded"
 
-    # Calibration configured: distinguish calibration_review vs calibration_completed vs review_in_progress.
-    if book.calibration_start_page is not None and book.calibration_page_count is not None:
-        cal_end = min(book.page_count, book.calibration_start_page + book.calibration_page_count - 1)
+    # Calibration configured or inferred from initial test batch: distinguish states.
+    cal_s = book.calibration_start_page
+    cal_c = book.calibration_page_count
+    if cal_s is None:
+        cal_s, cal_c = _infer_initial_calibration_from_runs(usable_runs)
+
+    if cal_s is not None and cal_c is not None:
+        cal_end = min(book.page_count, cal_s + cal_c - 1)
         has_remaining_run = any(
             str((r.config or {}).get("run_phase") or "") == "remaining"
             or (
@@ -262,6 +333,10 @@ def get_book_calibration_status(db: Session, book_id: uuid.UUID) -> dict[str, An
     start_page = book.calibration_start_page
     cal_count = book.calibration_page_count
     end_page = book.calibration_end_page or book.page_count
+
+    if start_page is None:
+        start_page, cal_count = _infer_initial_calibration_from_runs(runs)
+
     cal_range_end = (
         min(book.page_count, start_page + cal_count - 1)
         if (start_page is not None and cal_count is not None)
@@ -269,13 +344,41 @@ def get_book_calibration_status(db: Session, book_id: uuid.UUID) -> dict[str, An
     )
 
     if cal_range_end is not None and cal_range_end < end_page:
-        rem_start: int | None = cal_range_end + 1
-        rem_end: int | None = end_page
-        rem_count = rem_end - rem_start + 1
+        rem_start, rem_count = _first_uncovered_page_in_range(
+            db, book.id, cal_range_end + 1, end_page
+        )
+        rem_end: int | None = end_page if rem_start is not None else None
     else:
         rem_start = None
         rem_end = None
         rem_count = 0
+
+    # Only count genuinely untouched pages before start_page as skipped front matter
+    # (never mislabel already-OCR'd or approved pages as untouched front matter).
+    skipped_front_pages_count = 0
+    if start_page is not None and start_page > 1:
+        front_ocred = set(
+            db.scalars(
+                select(BookPage.page_number)
+                .join(OCRBlock, OCRBlock.book_page_id == BookPage.id)
+                .where(
+                    BookPage.book_id == book.id,
+                    BookPage.page_number < start_page,
+                )
+                .distinct()
+            ).all()
+        )
+        front_approved = set(
+            db.scalars(
+                select(BookPage.page_number).where(
+                    BookPage.book_id == book.id,
+                    BookPage.page_number < start_page,
+                    BookPage.review_status != "not_started",
+                )
+            ).all()
+        )
+        touched_front = front_ocred | front_approved
+        skipped_front_pages_count = max(0, (start_page - 1) - len(touched_front))
 
     cal_pages_approved = 0
     cal_pages_ocred = 0
@@ -345,7 +448,7 @@ def get_book_calibration_status(db: Session, book_id: uuid.UUID) -> dict[str, An
         "calibration_page_count": cal_count,
         "calibration_range_end": cal_range_end,
         "book_end_page": end_page,
-        "skipped_front_pages_count": max(0, (start_page - 1)) if start_page is not None else 0,
+        "skipped_front_pages_count": skipped_front_pages_count,
         "remaining_start_page": rem_start,
         "remaining_end_page": rem_end,
         "remaining_pages_count": rem_count,
@@ -871,7 +974,7 @@ def reapply_calibration_rules_to_unreviewed_pages(
     # First harvest any newly saved calibration edits so rules are up to date.
     harvest_calibration_corrections(db, book)
 
-    start_p = book.calibration_start_page or 1
+    # Scan all already-OCR'd unreviewed pages up to end_p (including pages before a later calibration batch).
     end_p = book.calibration_end_page or book.page_count
 
     unreviewed_pages = list(
@@ -879,7 +982,7 @@ def reapply_calibration_rules_to_unreviewed_pages(
             select(BookPage)
             .where(
                 BookPage.book_id == book.id,
-                BookPage.page_number >= start_p,
+                BookPage.page_number >= 1,
                 BookPage.page_number <= end_p,
                 BookPage.review_status != "approved",
                 BookPage.page_kind != "digital_text",
@@ -1069,6 +1172,7 @@ def start_remaining_pages_ocr(
     executor: Any,
     settings: AppSettings,
     book_id: uuid.UUID,
+    start_page: int | None = None,
     engines: list[str] | None = None,
     render_dpi: int = 300,
     preprocessing_profile: str = "none",
@@ -1089,18 +1193,36 @@ def start_remaining_pages_ocr(
     if book.calibration_completed_at is None:
         book.calibration_completed_at = _utcnow()
 
-    start_page = book.calibration_start_page or 1
-    cal_count = book.calibration_page_count or min(5, book.page_count)
-    cal_end = min(book.page_count, start_page + cal_count - 1)
+    cal_start = book.calibration_start_page
+    cal_count = book.calibration_page_count
+    if cal_start is None:
+        runs = list(
+            db.scalars(
+                select(OCRRun).where(OCRRun.book_id == book.id).order_by(OCRRun.created_at.desc())
+            ).all()
+        )
+        inferred_s, inferred_c = _infer_initial_calibration_from_runs(runs)
+        cal_start = inferred_s or 1
+        cal_count = inferred_c or min(5, book.page_count)
+    else:
+        cal_count = cal_count or min(5, book.page_count)
+
+    cal_end = min(book.page_count, cal_start + cal_count - 1)
     eff_end = book.calibration_end_page or book.page_count
 
-    rem_start = cal_end + 1
-    if rem_start > eff_end:
+    if start_page is not None:
+        rem_start: int | None = max(1, min(eff_end + 1, int(start_page)))
+    elif not force_rerun:
+        rem_start, _ = _first_uncovered_page_in_range(db, book.id, cal_end + 1, eff_end)
+    else:
+        rem_start = cal_end + 1
+
+    if rem_start is None or rem_start > eff_end:
         book.processing_state = "review_in_progress"
         db.commit()
         raise AppError(
             "NO_REMAINING_PAGES",
-            f"All pages in the configured range (PDF pages {start_page}–{eff_end}) were already included in calibration.",
+            f"All pages in the configured range (PDF pages {cal_start}–{eff_end}) were already processed.",
             status_code=400,
         )
 

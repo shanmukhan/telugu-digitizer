@@ -423,6 +423,7 @@ def post_process_remaining_pages(
         executor=executor,
         settings=settings,
         book_id=book_id,
+        start_page=payload.start_page,
         engines=payload.engines,
         render_dpi=payload.render_dpi,
         preprocessing_profile=payload.preprocessing_profile,
@@ -677,6 +678,7 @@ def start_ocr_run(
         tesseract_psm=payload.tesseract_psm,
         include_digital_text_pages=payload.include_digital_text_pages,
         force_rerun=payload.force_rerun,
+        apply_calibration_corrections=payload.apply_calibration_corrections,
     )
     return OCRRunCreateResponse(**res)
 

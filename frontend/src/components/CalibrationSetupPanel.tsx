@@ -9,6 +9,9 @@ interface CalibrationSetupPanelProps {
   initialEndPage?: number;
   disabled?: boolean;
   compact?: boolean;
+  coveredRangeLabel?: string | null;
+  nextUncoveredPage?: number | null;
+  firstScannedPage?: number | null;
   onStartCalibration: (config: {
     startPage: number;
     calibrationPageCount: number;
@@ -27,6 +30,9 @@ export function CalibrationSetupPanel({
   initialEndPage,
   disabled = false,
   compact = false,
+  coveredRangeLabel,
+  nextUncoveredPage,
+  firstScannedPage,
   onStartCalibration,
   onSkipCalibrationFullBook,
   onPreviewPageJump,
@@ -41,7 +47,13 @@ export function CalibrationSetupPanel({
   const endErrorId = useId();
 
   const totalPages = Math.max(1, book.page_count);
-  const defaultStart = Math.max(1, Math.min(totalPages, initialStartPage ?? book.calibration_start_page ?? 1));
+  const defaultStart = Math.max(
+    1,
+    Math.min(
+      totalPages,
+      initialStartPage ?? nextUncoveredPage ?? book.calibration_start_page ?? 1,
+    ),
+  );
   const defaultCount = Math.max(
     1,
     Math.min(
@@ -65,9 +77,15 @@ export function CalibrationSetupPanel({
   const [previewError, setPreviewError] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
-  // Reset form defaults cleanly when switching books.
+  // Reset form defaults cleanly when switching books or props.
   useEffect(() => {
-    const nextStart = Math.max(1, Math.min(totalPages, initialStartPage ?? book.calibration_start_page ?? 1));
+    const nextStart = Math.max(
+      1,
+      Math.min(
+        totalPages,
+        initialStartPage ?? nextUncoveredPage ?? book.calibration_start_page ?? 1,
+      ),
+    );
     const nextCount = Math.max(
       1,
       Math.min(
@@ -94,6 +112,7 @@ export function CalibrationSetupPanel({
     initialStartPage,
     initialCalibrationPages,
     initialEndPage,
+    nextUncoveredPage,
     totalPages,
   ]);
 
@@ -175,6 +194,8 @@ export function CalibrationSetupPanel({
     }
   }
 
+  const hasExistingOcr = Boolean(coveredRangeLabel && nextUncoveredPage && nextUncoveredPage > 1);
+
   return (
     <section
       className={`calibration-panel${compact ? " compact" : ""}`}
@@ -183,15 +204,18 @@ export function CalibrationSetupPanel({
       <div className="calibration-panel-head">
         <div>
           <div className="badge-row" style={{ marginBottom: "0.2rem" }}>
-            <span className="pill-tag info">🎯 Step 1 · OCR Calibration</span>
+            <span className="pill-tag info">
+              {hasExistingOcr ? "🎯 Additional Calibration Batch" : "🎯 Step 1 · OCR Calibration"}
+            </span>
             <h2 id={headingId} className="calibration-title">
               OCR Calibration Settings
             </h2>
             <span className="badge">Total PDF pages: {totalPages}</span>
           </div>
           <p className="hint-text" style={{ margin: 0 }}>
-            Process a small sample (5–10 pages) first, fix recurring Telugu OCR mistakes once, and
-            automatically apply your learned corrections to the remaining pages.
+            {hasExistingOcr
+              ? `Pages ${coveredRangeLabel} are already OCR'd. Run another small batch (5–10 pages) from the next uncovered page if you want to refine rules further before continuing.`
+              : "Process a small sample (5–10 pages) first, fix recurring Telugu OCR mistakes once, and automatically apply your learned corrections to the remaining pages."}
           </p>
         </div>
       </div>
@@ -239,6 +263,40 @@ export function CalibrationSetupPanel({
               </button>
               <span className="hint-text">of {totalPages} PDF pages</span>
             </div>
+            {nextUncoveredPage && nextUncoveredPage > 1 && (
+              <div className="badge-row" style={{ marginTop: "0.35rem" }}>
+                <span className="hint-text">Quick jump:</span>
+                <button
+                  type="button"
+                  className="btn-compact"
+                  disabled={disabled || submitting || parsedStart === nextUncoveredPage}
+                  onClick={() => {
+                    setStartPageStr(String(nextUncoveredPage));
+                    setTouchedStart(true);
+                    if (onPreviewPageJump) onPreviewPageJump(nextUncoveredPage);
+                  }}
+                >
+                  Next Un-OCR&apos;d (Page {nextUncoveredPage})
+                </button>
+                <button
+                  type="button"
+                  className="btn-compact"
+                  disabled={disabled || submitting || parsedStart === 1}
+                  onClick={() => {
+                    setStartPageStr("1");
+                    setTouchedStart(true);
+                    if (onPreviewPageJump) onPreviewPageJump(1);
+                  }}
+                >
+                  Page 1
+                </button>
+              </div>
+            )}
+            {nextUncoveredPage && nextUncoveredPage > 1 && startValid && parsedStart < nextUncoveredPage && (
+              <div className="hint-text" style={{ marginTop: "0.3rem", color: "var(--color-warning, #b45309)" }}>
+                ℹ️ Pages {coveredRangeLabel ?? `1–${nextUncoveredPage - 1}`} were already processed. Starting at Page {parsedStart} will re-run OCR on this range.
+              </div>
+            )}
             {showStartError && (
               <div id={startErrorId} className="field-error-msg" role="alert">
                 <span role="img" aria-label="Error">
@@ -336,7 +394,11 @@ export function CalibrationSetupPanel({
                 <div
                   className="cal-bar-seg skipped"
                   style={{ width: `${Math.max(2, skippedPct)}%` }}
-                  title={`Skipped front matter: PDF pages 1–${parsedStart - 1}`}
+                  title={
+                    hasExistingOcr
+                      ? `Already OCR'd / earlier pages: PDF pages 1–${parsedStart - 1}`
+                      : `Skipped front matter: PDF pages 1–${parsedStart - 1}`
+                  }
                 />
               )}
               {calPct > 0 && (
@@ -369,10 +431,19 @@ export function CalibrationSetupPanel({
               ) : (
                 <span className="badge">0 remaining pages after calibration</span>
               )}
-              {skippedFrontCount > 0 && (
+              {hasExistingOcr && startValid ? (
                 <span className="hint-text">
-                  PDF pages 1–{parsedStart - 1} untouched (front matter)
+                  Already OCR&apos;d: PDF pages {coveredRangeLabel} (preserved)
+                  {nextUncoveredPage && parsedStart > nextUncoveredPage
+                    ? ` · Untouched: PDF pages ${nextUncoveredPage}–${parsedStart - 1}`
+                    : ""}
                 </span>
+              ) : (
+                skippedFrontCount > 0 && (
+                  <span className="hint-text">
+                    PDF pages 1–{parsedStart - 1} untouched (front matter)
+                  </span>
+                )
               )}
             </div>
           </div>
@@ -407,6 +478,23 @@ export function CalibrationSetupPanel({
             <strong>PDF Page {previewPage} Preview</strong>
             <span className="hint-text">Verify Telugu body text starts here</span>
           </div>
+          {firstScannedPage && firstScannedPage > 1 && previewPage < firstScannedPage && (
+            <div className="hint-text" style={{ marginBottom: "0.35rem", color: "var(--color-warning, #b45309)" }}>
+              PDF Page {previewPage} is born-digital cover/metadata (not scanned Telugu).{" "}
+              <button
+                type="button"
+                className="btn-compact"
+                disabled={disabled || submitting}
+                onClick={() => {
+                  setStartPageStr(String(firstScannedPage));
+                  setTouchedStart(true);
+                  if (onPreviewPageJump) onPreviewPageJump(firstScannedPage);
+                }}
+              >
+                Jump to Page {firstScannedPage}
+              </button>
+            </div>
+          )}
           <div className="calibration-preview-frame">
             {!previewError ? (
               <img

@@ -678,3 +678,59 @@ def test_normalize_legacy_phrases_batch_reapply_and_visual_training_export(cal_c
         assert "manifest.json" in names
         assert any(n.startswith("tesseract/ground-truth/") and n.endswith(".gt.txt") for n in names)
 
+
+def test_inferred_calibration_and_remaining_start_skips_already_ocred_pages(cal_client) -> None:
+    """When a legacy 1..5 sample run exists plus partial OCR on 6..8, remaining_start advances to 9."""
+    client, app, settings = cal_client
+    if not (settings.tessdata_dir / "tel.traineddata").is_file():
+        pytest.skip("tel.traineddata missing.")
+
+    pdf_bytes = _build_multipage_scanned_pdf(
+        [f"తెలుగు కావ్యం పుట {i}" for i in range(1, 11)]
+    )
+    book_id = client.post(
+        "/api/v1/books",
+        files={"file": ("legacy_partial.pdf", pdf_bytes, "application/pdf")},
+        data={"title": "Legacy Sample Plus Partial Book"},
+    ).json()["book_id"]
+
+    # Legacy sample run on pages 1..5 (does not set book.calibration_start_page)
+    r1 = client.post(
+        f"/api/v1/books/{book_id}/ocr-runs",
+        json={"engines": ["tesseract_tel_best"], "page_range": {"start": 1, "end": 5}},
+    )
+    assert r1.status_code == 202
+    _wait_for_run(client, r1.json()["ocr_run_id"])
+
+    # Additional OCR on pages 6..8 (simulating partial continuation)
+    r2 = client.post(
+        f"/api/v1/books/{book_id}/ocr-runs",
+        json={"engines": ["tesseract_tel_best"], "page_range": {"start": 6, "end": 8}},
+    )
+    assert r2.status_code == 202
+    _wait_for_run(client, r2.json()["ocr_run_id"])
+
+    cal = client.get(f"/api/v1/books/{book_id}/calibration").json()
+    assert cal["calibration_start_page"] == 1
+    assert cal["calibration_page_count"] == 5
+    assert cal["calibration_range_end"] == 5
+    # Must advance past already-OCR'd pages 6..8 to page 9 (2 pages remaining: 9..10)
+    assert cal["remaining_start_page"] == 9
+    assert cal["remaining_end_page"] == 10
+    assert cal["remaining_pages_count"] == 2
+    assert cal["skipped_front_pages_count"] == 0
+
+    # Processing remaining pages must process ONLY pages 9..10 (2 pages), not re-OCR 6..8!
+    rem = client.post(
+        f"/api/v1/books/{book_id}/calibration/process-remaining",
+        json={"engines": ["tesseract_tel_best"]},
+    )
+    assert rem.status_code == 202
+    assert rem.json()["pages_total"] == 2
+    _wait_for_run(client, rem.json()["ocr_run_id"])
+
+    cal_done = client.get(f"/api/v1/books/{book_id}/calibration").json()
+    assert cal_done["remaining_pages_count"] == 0
+    assert cal_done["remaining_start_page"] is None
+
+

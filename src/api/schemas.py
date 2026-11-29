@@ -119,6 +119,7 @@ class CalibrationStartRequest(BaseModel):
 
 
 class CalibrationProcessRemainingRequest(BaseModel):
+    start_page: int | None = Field(default=None, ge=1)
     engines: list[str] = Field(default_factory=lambda: ["paddle_ppocrv5_te", "tesseract_tel_best"], min_length=1)
     render_dpi: int = Field(default=300, ge=72, le=600)
     preprocessing_profile: str = Field(default="none")
@@ -239,6 +240,7 @@ class OCRRunCreateRequest(BaseModel):
     tesseract_psm: int = Field(default=6, ge=0, le=13)
     include_digital_text_pages: bool = False
     force_rerun: bool = False
+    apply_calibration_corrections: bool = False
 
 
 class OCRRunCreateResponse(BaseModel):

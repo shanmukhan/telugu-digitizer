@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { BookCalibrationStatus, BookSummary, CorrectionMemoryRecord } from "../types/api";
 import { CalibrationSetupPanel } from "./CalibrationSetupPanel";
 import { CorrectionMemoryPanel } from "./CorrectionMemoryPanel";
+import { OcrRunnerDrawer } from "./OcrRunnerDrawer";
 import { OcrProgressStrip } from "./OcrStatusBar";
 import { SwitchBookDialog } from "./SwitchBookDialog";
 import { TopNavBar } from "./TopNavBar";
@@ -96,6 +97,148 @@ describe("OCR Calibration Settings with PDF Starting Page", () => {
     fireEvent.blur(startInput);
     expect(startInput).toHaveAttribute("aria-invalid", "true");
     expect(screen.getByRole("alert")).toHaveTextContent(/between 1 and 250/i);
+  });
+
+  it("advances default starting page to next uncovered page (e.g. 6) when pages 1–5 are already OCR'd and never mislabels them as untouched front matter", async () => {
+    const onStartCalibration = vi.fn().mockResolvedValue(undefined);
+    render(
+      <CalibrationSetupPanel
+        book={makeBook({ page_count: 406 })}
+        coveredRangeLabel="1–5"
+        nextUncoveredPage={6}
+        firstScannedPage={2}
+        onStartCalibration={onStartCalibration}
+      />,
+    );
+
+    // Starting page defaults to next uncovered page 6
+    const startInput = screen.getByLabelText("PDF Starting Page") as HTMLInputElement;
+    expect(startInput.value).toBe("6");
+
+    // Shows Additional Calibration Batch instead of Step 1
+    expect(screen.getByText(/Additional Calibration Batch/i)).toBeInTheDocument();
+
+    // Default 5 pages gives range 6–10
+    expect(screen.getByText(/Pages selected for calibration: PDF 6–10 \(5 pages\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Remaining after calibration: PDF 11–406 \(396 pages\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Already OCR'd: PDF pages 1–5 \(preserved\)/i)).toBeInTheDocument();
+    expect(screen.queryByText(/untouched \(front matter\)/i)).not.toBeInTheDocument();
+
+    // Quick jump buttons are available
+    expect(screen.getByRole("button", { name: "Page 1" })).toBeInTheDocument();
+    const jumpNextBtn = screen.getByRole("button", { name: /Next Un-OCR'd \(Page 6\)/i });
+    expect(jumpNextBtn).toBeInTheDocument();
+
+    // If user jumps to Page 1, informational notices show 1–5 already processed + digital cover hint
+    fireEvent.click(screen.getByRole("button", { name: "Page 1" }));
+    expect(startInput.value).toBe("1");
+    expect(screen.getByText(/Pages 1–5 were already processed/i)).toBeInTheDocument();
+    expect(screen.getByText(/born-digital cover\/metadata/i)).toBeInTheDocument();
+
+    // Jump back to next uncovered
+    fireEvent.click(jumpNextBtn);
+    expect(startInput.value).toBe("6");
+  });
+
+  it("keeps OcrRunnerDrawer remaining ranges consistent (no 6–406 vs 16–406 contradiction) and collapses extra calibration batch", async () => {
+    const onStartOcr = vi.fn().mockResolvedValue(undefined);
+    const onStartCalibration = vi.fn().mockResolvedValue(undefined);
+    const onProcessRemainingWithCalibration = vi.fn().mockResolvedValue(undefined);
+    const onReapplyCalibrationRules = vi.fn().mockResolvedValue(undefined);
+
+    const calibration: BookCalibrationStatus = {
+      book_id: "book-1",
+      page_count: 406,
+      processing_state: "paused",
+      calibration_start_page: 1,
+      calibration_page_count: 5,
+      calibration_range_end: 5,
+      book_end_page: 406,
+      skipped_front_pages_count: 0,
+      remaining_start_page: 17,
+      remaining_end_page: 406,
+      remaining_pages_count: 390,
+      calibration_pages_ocred: 4,
+      calibration_pages_approved: 4,
+      calibration_completed_at: null,
+      learned_word_rules_count: 8,
+      learned_char_patterns: [],
+      conflicting_rules_count: 0,
+      auto_applied_blocks_count: 0,
+    };
+
+    render(
+      <OcrRunnerDrawer
+        open
+        book={makeBook({ page_count: 406, scanned_pages_count: 405, digital_text_pages_count: 1 })}
+        runs={[
+          {
+            ocr_run_id: "run-sample",
+            engine: "paddleocr",
+            model_id: "PP-OCRv5",
+            status: "completed",
+            progress_current: 4,
+            progress_total: 4,
+            config: { start_page: 1, end_page: 5 },
+            created_at: "2026-11-28T00:00:00Z",
+            completed_at: "2026-11-28T00:05:00Z",
+          },
+          {
+            ocr_run_id: "run-partial",
+            engine: "paddleocr",
+            model_id: "PP-OCRv5",
+            status: "partial",
+            progress_current: 15,
+            progress_total: 405,
+            config: { start_page: 1, end_page: 406 },
+            created_at: "2026-11-28T01:00:00Z",
+            completed_at: null,
+          },
+        ]}
+        calibration={calibration}
+        capabilities={null}
+        isOcrRunning={false}
+        usePaddle
+        useTesseract
+        ocrStartPage="16"
+        ocrEndPage="406"
+        ocrPreprocessing="none"
+        ocrRenderDpi={300}
+        ocrForceRerun={false}
+        ocrIncludeDigital={false}
+        onUsePaddleChange={vi.fn()}
+        onUseTesseractChange={vi.fn()}
+        onStartPageChange={vi.fn()}
+        onEndPageChange={vi.fn()}
+        onPreprocessingChange={vi.fn()}
+        onRenderDpiChange={vi.fn()}
+        onForceRerunChange={vi.fn()}
+        onIncludeDigitalChange={vi.fn()}
+        onStartOcr={onStartOcr}
+        onStartCalibration={onStartCalibration}
+        onProcessRemainingWithCalibration={onProcessRemainingWithCalibration}
+        onReapplyCalibrationRules={onReapplyCalibrationRules}
+        onResumeRun={vi.fn().mockResolvedValue(undefined)}
+        onCancelRun={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // Every remaining-page CTA agrees on PDF 17–406 (no 6–406 contradiction!)
+    expect(
+      screen.getByRole("button", { name: /Apply Calibration & Continue \(PDF 17–406\)/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /Fast Draft Remaining \(17–406\)/i }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/PDF 6–406/i)).not.toBeInTheDocument();
+
+    // Only one Re-apply button (not duplicated in Quick Presets)
+    expect(screen.getAllByRole("button", { name: /Re-apply/i })).toHaveLength(1);
+
+    // Collapsible additional calibration batch proposes 17–21 (never 1–5)
+    expect(screen.getByText(/Calibrate Additional Batch \(Next: PDF 17–21\)/i)).toBeInTheDocument();
+    expect(screen.queryByText(/5-Page Accuracy Test/i)).not.toBeInTheDocument();
   });
 
   it("shows Apply Calibration & Process Remaining banner during calibration review", async () => {
