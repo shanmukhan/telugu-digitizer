@@ -529,7 +529,7 @@ def submit_block_edit(
     review_note: str | None = None,
     reviewer_id: str | None = None,
     add_to_correction_memory: bool = False,
-    memory_scope: str = "global_suggestion",
+    memory_scope: str = "book_only",
     correction_type: str | None = None,
     incorrect_span: str | None = None,
     corrected_span: str | None = None,
@@ -622,7 +622,7 @@ def submit_block_edit(
             reviewer_id=reviewer_id,
         )
 
-    # Track positive/negative evidence when approving or reverting an auto-applied calibration correction.
+    # Track positive/negative evidence when approving, overriding, or reverting an auto-applied calibration correction.
     if latest_edit is not None and latest_edit.action == "auto_applied" and isinstance(latest_edit.applied_rules, list):
         rule_uuids: list[uuid.UUID] = []
         for rule_item in latest_edit.applied_rules:
@@ -633,7 +633,9 @@ def submit_block_edit(
                 except (ValueError, TypeError):
                     pass
         if rule_uuids:
-            if action == "reverted" and reject_auto_applied_rules:
+            if (action == "reverted" and reject_auto_applied_rules) or (
+                action == "corrected" and edited_text.strip() != latest_edit.edited_text.strip()
+            ):
                 for cm in db.scalars(select(CorrectionMemory).where(CorrectionMemory.id.in_(rule_uuids))).all():
                     cm.rejected_count += 1
             elif action == "approved" and edited_text.strip() == latest_edit.edited_text.strip():
@@ -641,9 +643,10 @@ def submit_block_edit(
                     cm.approved_count += 1
 
     correction_entry_id: uuid.UUID | None = None
-    if add_to_correction_memory and action == "corrected" and previous_text.strip() != edited_text.strip():
+    diff_base_text = blk.raw_text
+    if add_to_correction_memory and action == "corrected" and diff_base_text.strip() != edited_text.strip():
         if incorrect_span and corrected_span:
-            _, _, left_ctx, right_ctx = extract_span_and_context(previous_text, edited_text)
+            _, _, left_ctx, right_ctx = extract_span_and_context(diff_base_text, edited_text)
             mem = create_correction_memory_entry(
                 db=db,
                 incorrect_text=incorrect_span,
@@ -658,8 +661,8 @@ def submit_block_edit(
             )
             correction_entry_id = mem.id
         else:
-            # Always learn at the word level rather than storing unnecessary sentence-to-sentence replacements.
-            for inc, cor, left_ctx, right_ctx in extract_word_level_corrections(previous_text, edited_text):
+            # Always learn from immutable raw OCR -> human text at the word level (never chained typos).
+            for inc, cor, left_ctx, right_ctx in extract_word_level_corrections(diff_base_text, edited_text):
                 if auto_filter_noise:
                     is_safe, _ = is_safe_auto_memory_rule(inc, cor)
                     if not is_safe:
@@ -678,6 +681,12 @@ def submit_block_edit(
                 )
                 if correction_entry_id is None:
                     correction_entry_id = mem.id
+
+    if page.review_status == "approved" and book is not None:
+        from src.services.calibration_service import harvest_approved_book_corrections
+
+        db.flush()
+        harvest_approved_book_corrections(db, book, page_ids=[page.id])
 
     db.commit()
     bump_sentence_context_epoch()
@@ -871,12 +880,13 @@ def update_page_review_status(
 
     if review_status == "approved":
         version = _get_or_create_human_draft_version(db, book_id)
-        if primary_run_id is not None:
+        resolved_run_id = primary_run_id or _resolve_primary_run_id_for_page(db, book_id, page.id)
+        if resolved_run_id is not None:
             run_blocks = list(
                 db.scalars(
                     select(OCRBlock)
                     .where(
-                        OCRBlock.ocr_run_id == primary_run_id,
+                        OCRBlock.ocr_run_id == resolved_run_id,
                         OCRBlock.book_page_id == page.id,
                     )
                     .order_by(OCRBlock.reading_order, OCRBlock.block_index)
@@ -895,16 +905,38 @@ def update_page_review_status(
                 missing_blocks = [b for b in run_blocks if b.id not in existing_doc_block_ids]
                 if missing_blocks:
                     missing_ids = [b.id for b in missing_blocks]
-                    latest_text_by_block: dict[uuid.UUID, str] = {}
+                    latest_edit_by_block: dict[uuid.UUID, ReviewEdit] = {}
                     for edit in db.scalars(
                         select(ReviewEdit)
                         .where(ReviewEdit.ocr_block_id.in_(missing_ids))
                         .order_by(ReviewEdit.created_at.asc(), ReviewEdit.id.asc())
                     ).all():
-                        latest_text_by_block[edit.ocr_block_id] = edit.edited_text
+                        latest_edit_by_block[edit.ocr_block_id] = edit
 
+                    approved_auto_rule_ids: list[uuid.UUID] = []
                     for blk in missing_blocks:
-                        final_txt = latest_text_by_block.get(blk.id, blk.raw_text)
+                        latest_ed = latest_edit_by_block.get(blk.id)
+                        if latest_ed is not None and latest_ed.action == "ignored":
+                            continue
+                        final_txt = latest_ed.edited_text if latest_ed is not None else blk.raw_text
+                        if latest_ed is not None and latest_ed.action == "auto_applied":
+                            db.add(
+                                ReviewEdit(
+                                    ocr_block_id=blk.id,
+                                    previous_text=final_txt,
+                                    edited_text=final_txt,
+                                    action="approved",
+                                    review_note="Page approval confirmed auto-applied correction",
+                                )
+                            )
+                            if isinstance(latest_ed.applied_rules, list):
+                                for rule_item in latest_ed.applied_rules:
+                                    cid_raw = rule_item.get("correction_id") if isinstance(rule_item, dict) else None
+                                    if cid_raw:
+                                        try:
+                                            approved_auto_rule_ids.append(uuid.UUID(str(cid_raw)))
+                                        except (ValueError, TypeError):
+                                            pass
                         db.add(
                             DocumentTextBlock(
                                 version_id=version.id,
@@ -915,6 +947,19 @@ def update_page_review_status(
                                 block_role="paragraph",
                             )
                         )
+                    if approved_auto_rule_ids:
+                        for cm in db.scalars(
+                            select(CorrectionMemory).where(CorrectionMemory.id.in_(approved_auto_rule_ids))
+                        ).all():
+                            cm.approved_count += 1
+
+        # Incrementally harvest book-specific rules from this newly approved reference page.
+        book_row = db.get(Book, book_id)
+        if book_row is not None:
+            from src.services.calibration_service import harvest_approved_book_corrections
+
+            db.flush()
+            harvest_approved_book_corrections(db, book_row, page_ids=[page.id])
 
         # If all scanned/mixed pages in the book are approved, mark the version approved.
         remaining_unapproved = db.scalar(
@@ -928,6 +973,7 @@ def update_page_review_status(
             version.status = "approved"
 
     db.commit()
+    bump_sentence_context_epoch()
     db.refresh(page)
     return {
         "book_id": book_id,
@@ -1041,7 +1087,7 @@ def batch_save_and_approve_page(
         review_note = item.get("review_note")
         reviewer_id = item.get("reviewer_id")
         add_to_memory = bool(item.get("add_to_correction_memory", True))
-        memory_scope = str(item.get("memory_scope") or "global_suggestion")
+        memory_scope = str(item.get("memory_scope") or "book_only")
         correction_type = item.get("correction_type")
 
         if action not in ALLOWED_EDIT_ACTIONS:
@@ -1103,8 +1149,26 @@ def batch_save_and_approve_page(
                 reviewer_id=reviewer_id,
             )
 
-        if add_to_memory and action == "corrected" and previous_text.strip() != edited_text.strip():
-            extracted_pairs = extract_word_level_corrections(previous_text, edited_text)
+        # Record negative/positive feedback if this batch edit overrides or confirms an auto_applied block.
+        if latest_edit is not None and latest_edit.action == "auto_applied" and isinstance(latest_edit.applied_rules, list):
+            rule_uuids: list[uuid.UUID] = []
+            for rule_item in latest_edit.applied_rules:
+                cid_raw = rule_item.get("correction_id") if isinstance(rule_item, dict) else None
+                if cid_raw:
+                    try:
+                        rule_uuids.append(uuid.UUID(str(cid_raw)))
+                    except (ValueError, TypeError):
+                        pass
+            if rule_uuids:
+                if action == "corrected" and edited_text.strip() != latest_edit.edited_text.strip():
+                    for cm in db.scalars(select(CorrectionMemory).where(CorrectionMemory.id.in_(rule_uuids))).all():
+                        cm.rejected_count += 1
+                elif action == "approved" and edited_text.strip() == latest_edit.edited_text.strip():
+                    for cm in db.scalars(select(CorrectionMemory).where(CorrectionMemory.id.in_(rule_uuids))).all():
+                        cm.approved_count += 1
+
+        if add_to_memory and action == "corrected" and blk.raw_text.strip() != edited_text.strip():
+            extracted_pairs = extract_word_level_corrections(blk.raw_text, edited_text)
             for inc, cor, left_ctx, right_ctx in extracted_pairs:
                 is_safe, _ = is_safe_auto_memory_rule(inc, cor)
                 if not is_safe:
@@ -1170,6 +1234,18 @@ def batch_save_and_approve_page(
                 continue
             current_txt = latest_edit.edited_text if latest_edit else blk.raw_text
             if approve_remaining_blocks and (latest_edit is None or latest_edit.action != "approved"):
+                if latest_edit is not None and latest_edit.action == "auto_applied" and isinstance(latest_edit.applied_rules, list):
+                    rule_uuids = []
+                    for rule_item in latest_edit.applied_rules:
+                        cid_raw = rule_item.get("correction_id") if isinstance(rule_item, dict) else None
+                        if cid_raw:
+                            try:
+                                rule_uuids.append(uuid.UUID(str(cid_raw)))
+                            except (ValueError, TypeError):
+                                pass
+                    if rule_uuids:
+                        for cm in db.scalars(select(CorrectionMemory).where(CorrectionMemory.id.in_(rule_uuids))).all():
+                            cm.approved_count += 1
                 db.add(
                     ReviewEdit(
                         ocr_block_id=blk.id,
@@ -1204,6 +1280,9 @@ def batch_save_and_approve_page(
     if mark_page_approved:
         page.review_status = "approved"
         db.flush()
+        from src.services.calibration_service import harvest_approved_book_corrections
+
+        harvest_approved_book_corrections(db, book, page_ids=[page.id])
         remaining_unapproved = db.scalar(
             select(func.count(BookPage.id)).where(
                 BookPage.book_id == book.id,

@@ -302,16 +302,23 @@ def _collect_export_pages(
             blocks_by_page[page_id] = next(iter(per_run.values()))
             continue
 
-        def _page_run_sort_key(item: tuple[uuid.UUID, list[tuple[uuid.UUID, uuid.UUID, str, str]]]) -> tuple[int, int, int]:
+        def _page_run_sort_key(item: tuple[uuid.UUID, list[tuple[uuid.UUID, uuid.UUID, str, str]]]) -> tuple[int, int, int, int]:
             rid, blks = item
             if text_version != "raw_ocr":
-                reviewed_hits = sum(
-                    1 for b_id, _, _, _ in blks if b_id in doc_block_by_ocr_id or b_id in latest_edit_by_block
+                human_hits = sum(
+                    1
+                    for b_id, _, _, _ in blks
+                    if b_id in doc_block_by_ocr_id
+                    or latest_action_by_block.get(b_id) in ("corrected", "approved", "ignored")
+                )
+                auto_hits = sum(
+                    1 for b_id, _, _, _ in blks if latest_action_by_block.get(b_id) == "auto_applied"
                 )
             else:
-                reviewed_hits = 0
-            # Prefer runs with human-approved/edited blocks on this page, then overall run priority.
-            return (1 if reviewed_hits > 0 else 0, reviewed_hits, -run_priority.get(rid, 9999))
+                human_hits = 0
+                auto_hits = 0
+            # Prefer runs with human-approved/edited blocks strictly over unreviewed auto_applied blocks.
+            return (1 if human_hits > 0 else 0, human_hits, auto_hits, -run_priority.get(rid, 9999))
 
         _best_rid, best_blocks = max(per_run.items(), key=_page_run_sort_key)
         blocks_by_page[page_id] = best_blocks

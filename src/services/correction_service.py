@@ -28,10 +28,24 @@ _TELUGU_LETTER_RE = re.compile(r"[\u0C05-\u0C39\u0C58-\u0C61]")
 _DIGITS_AND_PUNCT_ONLY_RE = re.compile(r"^[\d\u0C66-\u0C6F\s\W_]+$")
 _EDGE_PUNCT = ".,!?;:\"'()[]{}—–-।॥“”‘’"
 _SPLIT_KEEP_WS_RE = re.compile(r"(\s+)")
+_GENERIC_CONTEXT_STOPWORDS = frozenset(
+    {"అని", "మరియు", "లో", "కు", "కి", "ను", "ని", "తో", "గా", "ఆ", "ఈ", "ఒక", "చాలా"}
+)
 
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def strip_telugu_joiners_for_lookup(text: str) -> str:
+    """Strip ZWNJ/ZWJ joiners strictly for lookup-key matching (never mutates target text)."""
+    return text.replace("\u200c", "").replace("\u200d", "")
+
+
+def _is_substantive_context_token(token: str) -> bool:
+    """Return True when a neighbor token carries real disambiguating signal beyond generic particles."""
+    core = strip_telugu_joiners_for_lookup(normalize_lookup_form(token))
+    return len(core) >= 2 and core not in _GENERIC_CONTEXT_STOPWORDS
 
 
 def _strip_edge_punctuation(span: str) -> tuple[str, str, str]:
@@ -351,24 +365,28 @@ def _context_score(
     query_right: str | None,
     query_book_id: uuid.UUID | None,
 ) -> tuple[str, int]:
-    """Compute contextual match ('strong' | 'medium' | 'weak') and sort rank.
+    """Compute contextual match ('strong' | 'medium' | 'none' | 'weak') and sort rank.
 
-    Supports both full-window context matches and immediate-neighbor (1-word) context matches
-    so surrounding sentence words disambiguate conflicting word corrections reliably.
+    Guarantees that actual surrounding-word context matches strictly outrank context-free
+    same-book rules so context-sensitive words are never blindly overwritten.
     """
     q_left_tokens = [
-        normalize_lookup_form(t) for t in normalize_nfc(query_left or "").split() if normalize_lookup_form(t)
+        strip_telugu_joiners_for_lookup(normalize_lookup_form(t))
+        for t in normalize_nfc(query_left or "").split()
+        if normalize_lookup_form(t)
     ]
     q_right_tokens = [
-        normalize_lookup_form(t) for t in normalize_nfc(query_right or "").split() if normalize_lookup_form(t)
+        strip_telugu_joiners_for_lookup(normalize_lookup_form(t))
+        for t in normalize_nfc(query_right or "").split()
+        if normalize_lookup_form(t)
     ]
     e_left_tokens = [
-        normalize_lookup_form(t)
+        strip_telugu_joiners_for_lookup(normalize_lookup_form(t))
         for t in normalize_nfc(entry.left_context or "").split()
         if normalize_lookup_form(t)
     ]
     e_right_tokens = [
-        normalize_lookup_form(t)
+        strip_telugu_joiners_for_lookup(normalize_lookup_form(t))
         for t in normalize_nfc(entry.right_context or "").split()
         if normalize_lookup_form(t)
     ]
@@ -384,21 +402,25 @@ def _context_score(
 
     left_match = exact_left or near_left
     right_match = exact_right or near_right
+    left_substantive = bool(left_match and e_left_tokens and _is_substantive_context_token(e_left_tokens[-1]))
+    right_substantive = bool(right_match and e_right_tokens and _is_substantive_context_token(e_right_tokens[0]))
     same_book = bool(query_book_id is not None and entry.book_id == query_book_id)
 
     if left_match and right_match:
         return "strong", 4
-    if (exact_left and not e_right_tokens) or (exact_right and not e_left_tokens):
+    if (exact_left and not e_right_tokens and (len(e_left_tokens) >= 2 or left_substantive)) or (
+        exact_right and not e_left_tokens and (len(e_right_tokens) >= 2 or right_substantive)
+    ):
         return "strong", 3
-    if (near_left and not e_right_tokens) or (near_right and not e_left_tokens):
+    if (near_left and not e_right_tokens and left_substantive) or (
+        near_right and not e_left_tokens and right_substantive
+    ):
         return "strong", 3
     if left_match or right_match:
         return "medium", 2
-    if entry.scope == "book_only" and same_book:
-        return "medium", 2
     if same_book:
-        return "medium", 2
-    return "weak", 1
+        return "none", 1
+    return "weak", 0
 
 
 def create_correction_memory_entry(
@@ -587,22 +609,30 @@ def search_corrections(
 def build_suggestion_index(
     active_entries: list[CorrectionMemory],
     book_id: uuid.UUID,
+    *,
+    include_global: bool = True,
 ) -> tuple[dict[str, list[CorrectionMemory]], dict[tuple[str, str], set[uuid.UUID]]]:
     """Pre-index active correction memory entries once per page review/OCR request."""
     by_incorrect: dict[str, list[CorrectionMemory]] = {}
     books_by_pair: dict[tuple[str, str], set[uuid.UUID]] = {}
     seen_per_key: dict[str, set[uuid.UUID]] = {}
     for entry in active_entries:
-        if not (
-            entry.scope == "global_suggestion"
-            or (entry.scope == "book_only" and entry.book_id == book_id)
-        ):
+        is_same_book = entry.book_id == book_id
+        if entry.scope == "book_only":
+            if not is_same_book:
+                continue
+        elif entry.scope == "global_suggestion":
+            if not include_global and not is_same_book:
+                continue
+        else:
             continue
         inc_key = normalize_nfc(entry.incorrect_text).strip()
         norm_key = getattr(entry, "normalized_incorrect", None) or normalize_lookup_form(inc_key)
+        joiner_inc = strip_telugu_joiners_for_lookup(inc_key)
+        joiner_norm = strip_telugu_joiners_for_lookup(norm_key)
         cor_key = normalize_nfc(entry.corrected_text).strip()
 
-        for key in (inc_key, norm_key):
+        for key in (inc_key, norm_key, joiner_inc, joiner_norm):
             if not key:
                 continue
             bucket_seen = seen_per_key.setdefault(key, set())
@@ -612,6 +642,23 @@ def build_suggestion_index(
             if entry.book_id is not None:
                 books_by_pair.setdefault((key, cor_key), set()).add(entry.book_id)
     return by_incorrect, books_by_pair
+
+
+def build_replacement_span(
+    *,
+    span_nfc: str,
+    lead_punct: str,
+    trail_punct: str,
+    entry: CorrectionMemory,
+    matched_exact: bool,
+) -> str:
+    """Re-attach surrounding punctuation safely without duplicating asymmetric OCR punctuation."""
+    if matched_exact:
+        return entry.corrected_text
+    inc_lead, _, inc_trail = _strip_edge_punctuation(normalize_nfc(entry.incorrect_text).strip())
+    eff_lead = "" if (inc_lead and lead_punct.endswith(inc_lead)) else lead_punct
+    eff_trail = "" if (inc_trail and trail_punct.startswith(inc_trail)) else trail_punct
+    return f"{eff_lead}{entry.corrected_text}{eff_trail}"
 
 
 def find_block_suggestions_from_index(
@@ -642,12 +689,27 @@ def find_block_suggestions_from_index(
             lead_punct = ""
             trail_punct = ""
             lookup_key = span_nfc
+            matched_exact = False
             candidates = by_incorrect.get(lookup_key)
+            if candidates:
+                matched_exact = True
+            else:
+                joiner_span = strip_telugu_joiners_for_lookup(span_nfc)
+                if joiner_span != span_nfc:
+                    candidates = by_incorrect.get(joiner_span)
+                    if candidates:
+                        lookup_key = joiner_span
+                        matched_exact = True
             if not candidates:
                 lead_punct, core_span, trail_punct = _strip_edge_punctuation(span_nfc)
                 if core_span and core_span != span_nfc:
                     lookup_key = core_span
                     candidates = by_incorrect.get(lookup_key)
+                if not candidates and core_span:
+                    joiner_core = strip_telugu_joiners_for_lookup(core_span)
+                    if joiner_core and joiner_core != core_span:
+                        lookup_key = joiner_core
+                        candidates = by_incorrect.get(lookup_key)
             if not candidates:
                 continue
 
@@ -667,7 +729,13 @@ def find_block_suggestions_from_index(
                 seen_ids.add(entry.id)
                 ctx_label, ctx_rank = _context_score(entry, left_ctx, right_ctx, book_id)
                 is_book_specific = 1 if (entry.scope == "book_only" and entry.book_id == book_id) else 0
-                replacement_span = f"{lead_punct}{entry.corrected_text}{trail_punct}"
+                replacement_span = build_replacement_span(
+                    span_nfc=span_nfc,
+                    lead_punct=lead_punct,
+                    trail_punct=trail_punct,
+                    entry=entry,
+                    matched_exact=matched_exact,
+                )
                 proposed_block_text = f"{prefix_ws_preserved}{replacement_span}{suffix_ws_preserved}"
                 cor_key = normalize_nfc(entry.corrected_text).strip()
                 suggestions.append(

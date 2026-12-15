@@ -545,7 +545,22 @@ class OCRJobExecutor:
             tesseract_psm = int(cfg.get("tesseract_psm") if cfg.get("tesseract_psm") is not None else 6)
             include_digital = bool(cfg.get("include_digital_text_pages", False))
             run_phase = str(cfg.get("run_phase") or "")
-            apply_calibration = bool(cfg.get("apply_calibration_corrections", False))
+            apply_calibration_cfg = cfg.get("apply_calibration_corrections")
+            apply_calibration_explicit = bool(cfg.get("apply_calibration_explicit", False))
+            apply_calibration_disabled = apply_calibration_explicit and (apply_calibration_cfg is False)
+            apply_calibration = bool(apply_calibration_cfg) if apply_calibration_cfg is not None else False
+            if not apply_calibration and run_phase != "calibration" and not apply_calibration_disabled:
+                from src.services.calibration_service import (
+                    book_has_learned_knowledge,
+                    harvest_approved_book_corrections,
+                )
+
+                harvest_approved_book_corrections(db, book)
+                db.flush()
+                if book_has_learned_knowledge(db, book.id):
+                    apply_calibration = True
+                    ocr_run.config = {**cfg, "apply_calibration_corrections": True}
+                    db.commit()
 
             if run_id in self._cancelled_runs:
                 ocr_run.status = "partial"
@@ -731,12 +746,22 @@ class OCRJobExecutor:
                             created_blocks.append(blk_row)
 
                         auto_applied_count = 0
-                        if apply_calibration and created_blocks:
+                        should_apply_now = apply_calibration
+                        if not should_apply_now and run_phase != "calibration" and not apply_calibration_disabled:
+                            from src.services.calibration_service import book_has_learned_knowledge
+
+                            should_apply_now = book_has_learned_knowledge(db, book.id)
+                            if should_apply_now:
+                                apply_calibration = True
+                        if should_apply_now and created_blocks:
                             db.flush()
                             from src.services.calibration_service import (
                                 apply_learned_corrections_to_page_blocks,
+                                harvest_approved_book_corrections,
                             )
 
+                            harvest_approved_book_corrections(db, book)
+                            db.flush()
                             auto_applied_count = apply_learned_corrections_to_page_blocks(
                                 db=db,
                                 book=book,
@@ -838,7 +863,7 @@ def create_or_reuse_ocr_runs(
     include_digital_text_pages: bool,
     force_rerun: bool,
     run_phase: str | None = None,
-    apply_calibration_corrections: bool = False,
+    apply_calibration_corrections: bool | None = None,
 ) -> dict[str, Any]:
     """Create durable ProcessingJob + OCRRun rows or reuse matching completed runs."""
     if preprocessing_profile not in ALLOWED_PREPROCESSING_PROFILES:
@@ -851,6 +876,27 @@ def create_or_reuse_ocr_runs(
     book = db.get(Book, book_id)
     if book is None:
         raise AppError("BOOK_NOT_FOUND", f"Book {book_id} not found.", status_code=404)
+
+    apply_explicit = apply_calibration_corrections is not None
+    if apply_calibration_corrections is None:
+        if run_phase == "calibration":
+            effective_apply_calibration = False
+        else:
+            from src.services.calibration_service import (
+                book_has_learned_knowledge,
+                harvest_approved_book_corrections,
+            )
+
+            harvest_approved_book_corrections(db, book)
+            db.flush()
+            effective_apply_calibration = book_has_learned_knowledge(db, book.id)
+    else:
+        effective_apply_calibration = bool(apply_calibration_corrections)
+        if effective_apply_calibration:
+            from src.services.calibration_service import harvest_approved_book_corrections
+
+            harvest_approved_book_corrections(db, book)
+            db.flush()
 
     s_page = 1 if start_page is None else int(start_page)
     e_page = book.page_count if end_page is None else int(end_page)
@@ -902,7 +948,7 @@ def create_or_reuse_ocr_runs(
             preprocessing_profile=preprocessing_profile,
             tesseract_psm=tesseract_psm,
             include_digital_text_pages=include_digital_text_pages,
-            apply_calibration_corrections=apply_calibration_corrections,
+            apply_calibration_corrections=effective_apply_calibration,
         )
         active_existing = db.scalars(
             select(OCRRun)
@@ -934,6 +980,8 @@ def create_or_reuse_ocr_runs(
             if existing is not None and existing.status in ("partial", "failed"):
                 reused_all = False
                 existing.status = "queued"
+                if effective_apply_calibration:
+                    existing.config = {**(existing.config or {}), "apply_calibration_corrections": True}
                 job = db.get(ProcessingJob, existing.processing_job_id) if existing.processing_job_id else None
                 if job is not None:
                     job.status = "queued"
@@ -975,7 +1023,8 @@ def create_or_reuse_ocr_runs(
                 "tesseract_psm": tesseract_psm if canon == "tesseract_tel_best" else None,
                 "include_digital_text_pages": include_digital_text_pages,
                 "run_phase": run_phase,
-                "apply_calibration_corrections": bool(apply_calibration_corrections),
+                "apply_calibration_corrections": effective_apply_calibration,
+                "apply_calibration_explicit": apply_explicit,
             },
         )
         db.add(ocr_run)
@@ -1010,6 +1059,14 @@ def resume_ocr_run(
         raise AppError("OCR_RUN_NOT_FOUND", f"OCR run {run_id} not found.", status_code=404)
     if ocr_run.status in ("completed", "running", "queued"):
         return ocr_run
+    cfg = dict(ocr_run.config or {})
+    if str(cfg.get("run_phase") or "") != "calibration" and not (
+        cfg.get("apply_calibration_explicit") is True and cfg.get("apply_calibration_corrections") is False
+    ):
+        from src.services.calibration_service import book_has_learned_knowledge
+
+        if book_has_learned_knowledge(db, ocr_run.book_id):
+            ocr_run.config = {**cfg, "apply_calibration_corrections": True}
     ocr_run.status = "queued"
     ocr_run.error_summary = None
     if ocr_run.processing_job_id:

@@ -6,7 +6,8 @@ import difflib
 import logging
 import re
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -32,12 +33,15 @@ from src.evaluation.metrics import normalize_nfc
 from src.services.correction_service import (
     _context_score,
     _strip_edge_punctuation,
+    build_replacement_span,
     build_suggestion_index,
+    classify_unit_type,
     compute_reliability_score,
     create_correction_memory_entry,
     extract_word_level_corrections,
     is_safe_auto_memory_rule,
     normalize_lookup_form,
+    strip_telugu_joiners_for_lookup,
 )
 
 LOGGER = logging.getLogger("telugu_digitizer.services.calibration")
@@ -56,6 +60,208 @@ ALLOWED_PROCESSING_STATES = {
 
 _SPLIT_KEEP_WS_RE = re.compile(r"(\s+)")
 _TELUGU_WORD_RE = re.compile(r"^[\u0C00-\u0C63\u0C78-\u0C7F\u200C\u200D]+$")
+
+
+@dataclass
+class BookLanguageProfile:
+    """Book-specific language knowledge derived strictly from human-approved pages & book rules."""
+
+    book_id: uuid.UUID
+    approved_page_numbers: set[int] = field(default_factory=set)
+    book_vocab: Counter[str] = field(default_factory=Counter)
+    vocab_by_lookup: dict[str, str] = field(default_factory=dict)
+    left_bigrams: Counter[tuple[str, str]] = field(default_factory=Counter)
+    right_bigrams: Counter[tuple[str, str]] = field(default_factory=Counter)
+
+    def add_verified_text(self, text: str, *, weight: int = 1) -> None:
+        raw_tokens = normalize_nfc(text).split()
+        cleaned: list[tuple[str, str]] = []
+        for raw in raw_tokens:
+            _, core, _ = _strip_edge_punctuation(raw)
+            if core and _TELUGU_WORD_RE.fullmatch(core):
+                key = strip_telugu_joiners_for_lookup(core)
+                if key:
+                    cleaned.append((core, key))
+        for idx, (core, key) in enumerate(cleaned):
+            self.book_vocab[core] += weight
+            prev_best = self.vocab_by_lookup.get(key)
+            if prev_best is None or self.book_vocab[core] > self.book_vocab[prev_best]:
+                self.vocab_by_lookup[key] = core
+            if idx > 0:
+                self.left_bigrams[(cleaned[idx - 1][1], key)] += weight
+            if idx + 1 < len(cleaned):
+                self.right_bigrams[(key, cleaned[idx + 1][1])] += weight
+
+    def has_word(self, word: str) -> bool:
+        if not word:
+            return False
+        nfc = normalize_nfc(word).strip()
+        if nfc in self.book_vocab:
+            return True
+        return strip_telugu_joiners_for_lookup(nfc) in self.vocab_by_lookup
+
+    def lookup_word(self, word: str) -> str | None:
+        if not word:
+            return None
+        nfc = normalize_nfc(word).strip()
+        if nfc in self.book_vocab:
+            return nfc
+        return self.vocab_by_lookup.get(strip_telugu_joiners_for_lookup(nfc))
+
+    def bigram_support(
+        self,
+        prev_tok: str | None,
+        word: str,
+        next_tok: str | None,
+    ) -> int:
+        key = strip_telugu_joiners_for_lookup(normalize_lookup_form(word))
+        if not key:
+            return 0
+        hits = 0
+        if prev_tok:
+            p_key = strip_telugu_joiners_for_lookup(normalize_lookup_form(prev_tok))
+            if p_key:
+                hits += self.left_bigrams.get((p_key, key), 0)
+        if next_tok:
+            n_key = strip_telugu_joiners_for_lookup(normalize_lookup_form(next_tok))
+            if n_key:
+                hits += self.right_bigrams.get((key, n_key), 0)
+        return hits
+
+
+def build_book_language_profile(db: Session, book: Book) -> BookLanguageProfile:
+    """Build a fresh per-book vocabulary & bigram profile strictly from approved pages & book rules.
+
+    Never includes unapproved draft pages, unvalidated ``auto_applied`` blocks, or data from
+    other books.
+    """
+    profile = BookLanguageProfile(book_id=book.id)
+
+    approved_pages = list(
+        db.scalars(
+            select(BookPage)
+            .where(
+                BookPage.book_id == book.id,
+                BookPage.review_status == "approved",
+            )
+            .order_by(BookPage.page_number)
+        ).all()
+    )
+    if approved_pages:
+        profile.approved_page_numbers = {p.page_number for p in approved_pages}
+        page_ids = [p.id for p in approved_pages]
+
+        blocks = list(
+            db.scalars(
+                select(OCRBlock)
+                .where(OCRBlock.book_page_id.in_(page_ids))
+                .order_by(OCRBlock.book_page_id, OCRBlock.reading_order, OCRBlock.block_index)
+            ).all()
+        )
+        if blocks:
+            block_ids = [b.id for b in blocks]
+            latest_edit_by_block: dict[uuid.UUID, ReviewEdit] = {}
+            for edit in db.scalars(
+                select(ReviewEdit)
+                .where(ReviewEdit.ocr_block_id.in_(block_ids))
+                .order_by(ReviewEdit.created_at.asc(), ReviewEdit.id.asc())
+            ).all():
+                latest_edit_by_block[edit.ocr_block_id] = edit
+
+            # Group blocks by (page_id, ocr_run_id) and pick the single human-reviewed/best run per page.
+            by_page_run: dict[uuid.UUID, dict[uuid.UUID, list[OCRBlock]]] = defaultdict(lambda: defaultdict(list))
+            for blk in blocks:
+                by_page_run[blk.book_page_id][blk.ocr_run_id].append(blk)
+
+            for page_id, per_run in by_page_run.items():
+                _ = page_id
+                best_run_blocks = max(
+                    per_run.values(),
+                    key=lambda blks: (
+                        sum(
+                            1
+                            for b in blks
+                            if (ed := latest_edit_by_block.get(b.id)) is not None
+                            and ed.action in ("corrected", "approved")
+                        ),
+                        len(blks),
+                    ),
+                )
+                for blk in best_run_blocks:
+                    latest = latest_edit_by_block.get(blk.id)
+                    if latest is not None:
+                        if latest.action in ("ignored", "auto_applied"):
+                            # Ignored lines or unvalidated auto_applied lines are never authoritative.
+                            continue
+                        verified_txt = latest.edited_text
+                    else:
+                        # Page was explicitly marked approved with this OCR text unchanged.
+                        verified_txt = blk.raw_text
+                    if verified_txt and verified_txt.strip():
+                        profile.add_verified_text(verified_txt, weight=2)
+
+    # Also incorporate verified target words & contexts from active book_only rules for this book.
+    book_rules = list(
+        db.scalars(
+            select(CorrectionMemory).where(
+                CorrectionMemory.language_code == book.language_code,
+                CorrectionMemory.book_id == book.id,
+                CorrectionMemory.scope == "book_only",
+                CorrectionMemory.status == "active",
+                CorrectionMemory.approved_count > CorrectionMemory.rejected_count,
+                CorrectionMemory.rejected_count == 0,
+            )
+        ).all()
+    )
+    for rule in book_rules:
+        weight = max(1, int(rule.approved_count))
+        profile.add_verified_text(rule.corrected_text, weight=weight)
+        cor_tokens = [
+            strip_telugu_joiners_for_lookup(_strip_edge_punctuation(t)[1])
+            for t in normalize_nfc(rule.corrected_text).split()
+            if _TELUGU_WORD_RE.fullmatch(_strip_edge_punctuation(t)[1])
+        ]
+        if cor_tokens:
+            if rule.left_context:
+                l_toks = [
+                    strip_telugu_joiners_for_lookup(_strip_edge_punctuation(t)[1])
+                    for t in normalize_nfc(rule.left_context).split()
+                    if _TELUGU_WORD_RE.fullmatch(_strip_edge_punctuation(t)[1])
+                ]
+                if l_toks:
+                    profile.left_bigrams[(l_toks[-1], cor_tokens[0])] += weight
+            if rule.right_context:
+                r_toks = [
+                    strip_telugu_joiners_for_lookup(_strip_edge_punctuation(t)[1])
+                    for t in normalize_nfc(rule.right_context).split()
+                    if _TELUGU_WORD_RE.fullmatch(_strip_edge_punctuation(t)[1])
+                ]
+                if r_toks:
+                    profile.right_bigrams[(cor_tokens[-1], r_toks[0])] += weight
+
+    return profile
+
+
+def book_has_learned_knowledge(db: Session, book_id: uuid.UUID) -> bool:
+    """Return True when the book has approved reference pages or active book-specific rules."""
+    approved_cnt = db.scalar(
+        select(func.count(BookPage.id)).where(
+            BookPage.book_id == book_id,
+            BookPage.review_status == "approved",
+        )
+    )
+    if int(approved_cnt or 0) > 0:
+        return True
+    rule_cnt = db.scalar(
+        select(func.count(CorrectionMemory.id)).where(
+            CorrectionMemory.book_id == book_id,
+            CorrectionMemory.scope == "book_only",
+            CorrectionMemory.status == "active",
+            CorrectionMemory.approved_count > CorrectionMemory.rejected_count,
+            CorrectionMemory.rejected_count == 0,
+        )
+    )
+    return int(rule_cnt or 0) > 0
 
 
 def _utcnow() -> datetime:
@@ -407,12 +613,13 @@ def get_book_calibration_status(db: Session, book_id: uuid.UUID) -> dict[str, An
             or 0
         )
 
-    # Book-specific + book-originated active rules.
+    # Book-specific active rules (isolated to this book).
     book_rules = list(
         db.scalars(
             select(CorrectionMemory).where(
                 CorrectionMemory.language_code == book.language_code,
                 CorrectionMemory.status == "active",
+                CorrectionMemory.scope == "book_only",
                 CorrectionMemory.book_id == book.id,
             )
         ).all()
@@ -424,8 +631,23 @@ def get_book_calibration_status(db: Session, book_id: uuid.UUID) -> dict[str, An
     conflicts_count = sum(1 for v in targets_by_norm.values() if len(v) > 1)
 
     char_patterns = extract_recurring_char_patterns(
-        [(r.incorrect_text, r.corrected_text) for r in book_rules if r.approved_count > r.rejected_count]
+        [
+            (r.incorrect_text, r.corrected_text)
+            for r in book_rules
+            if r.approved_count > r.rejected_count and r.rejected_count == 0
+        ]
     )
+
+    approved_reference_pages_count = int(
+        db.scalar(
+            select(func.count(BookPage.id)).where(
+                BookPage.book_id == book.id,
+                BookPage.review_status == "approved",
+            )
+        )
+        or 0
+    )
+    book_profile = build_book_language_profile(db, book) if (approved_reference_pages_count > 0 or book_rules) else None
 
     auto_applied_blocks_count = int(
         db.scalar(
@@ -455,67 +677,72 @@ def get_book_calibration_status(db: Session, book_id: uuid.UUID) -> dict[str, An
         "calibration_pages_ocred": cal_pages_ocred,
         "calibration_pages_approved": cal_pages_approved,
         "calibration_completed_at": book.calibration_completed_at,
-        "learned_word_rules_count": len([r for r in book_rules if r.approved_count > r.rejected_count]),
+        "learned_word_rules_count": len(
+            [r for r in book_rules if r.approved_count > r.rejected_count and r.rejected_count == 0]
+        ),
         "learned_char_patterns": char_patterns,
         "conflicting_rules_count": conflicts_count,
         "auto_applied_blocks_count": auto_applied_blocks_count,
+        "approved_reference_pages_count": approved_reference_pages_count,
+        "book_vocab_size": len(book_profile.book_vocab) if book_profile is not None else 0,
     }
 
 
-def harvest_calibration_corrections(
+def harvest_approved_book_corrections(
     db: Session,
     book: Book,
+    *,
+    page_ids: list[uuid.UUID] | None = None,
 ) -> dict[str, int]:
-    """Harvest any approved/corrected word-level edits from calibration pages into book-specific memory."""
-    start_page = book.calibration_start_page or 1
-    cal_end = (
-        min(book.page_count, start_page + book.calibration_page_count - 1)
-        if book.calibration_page_count
-        else min(book.page_count, start_page + 4)
-    )
+    """Incrementally harvest human-validated word-level rules from approved pages in O(1) SQL queries.
 
-    cal_pages = list(
-        db.scalars(
-            select(BookPage)
-            .where(
-                BookPage.book_id == book.id,
-                BookPage.page_number >= start_page,
-                BookPage.page_number <= cal_end,
-            )
-            .order_by(BookPage.page_number)
-        ).all()
+    Guarantees:
+    - Only pages with ``review_status == 'approved'`` are treated as authoritative reference pages.
+    - Uses the true latest ``ReviewEdit`` across ALL actions: reverted, ignored, or unvalidated
+      ``auto_applied`` blocks are never harvested (and previously harvested rules from a reverted
+      block are superseded).
+    - Always diffs immutable ``ocr_blocks.raw_text`` against the human-approved text and stores
+      rules strictly with ``scope='book_only'`` and ``book_id=book.id`` without N+1 DB queries.
+    """
+    page_stmt = select(BookPage).where(
+        BookPage.book_id == book.id,
+        BookPage.review_status == "approved",
     )
-    if not cal_pages:
+    if page_ids is not None:
+        if not page_ids:
+            return {"created_rules": 0, "existing_rules": 0}
+        page_stmt = page_stmt.where(BookPage.id.in_(page_ids))
+    approved_pages = list(db.scalars(page_stmt.order_by(BookPage.page_number)).all())
+    if not approved_pages:
         return {"created_rules": 0, "existing_rules": 0}
 
-    page_num_by_id = {p.id: p.page_number for p in cal_pages}
-    page_ids = list(page_num_by_id.keys())
+    page_num_by_id = {p.id: p.page_number for p in approved_pages}
+    resolved_page_ids = list(page_num_by_id.keys())
 
-    # Preload blocks on calibration pages that have human edits.
     blocks = list(
-        db.scalars(select(OCRBlock).where(OCRBlock.book_page_id.in_(page_ids))).all()
+        db.scalars(select(OCRBlock).where(OCRBlock.book_page_id.in_(resolved_page_ids))).all()
     )
     if not blocks:
         return {"created_rules": 0, "existing_rules": 0}
 
     block_ids = [b.id for b in blocks]
+    # Fetch the TRUE latest edit across ALL actions so reverted/ignored/auto_applied are respected.
     latest_edit_by_block: dict[uuid.UUID, ReviewEdit] = {}
     for edit in db.scalars(
         select(ReviewEdit)
-        .where(
-            ReviewEdit.ocr_block_id.in_(block_ids),
-            ReviewEdit.action.in_(["corrected", "approved"]),
-        )
+        .where(ReviewEdit.ocr_block_id.in_(block_ids))
         .order_by(ReviewEdit.created_at.asc(), ReviewEdit.id.asc())
     ).all():
         latest_edit_by_block[edit.ocr_block_id] = edit
 
-    # Preload already-recorded (source_ocr_block_id, normalized_incorrect, corrected_text) to stay idempotent.
-    existing_rules = list(
+    # Preload ALL book_only rules for this book once (eliminates N+1 SELECTs inside the loop).
+    existing_book_rules = list(
         db.scalars(
             select(CorrectionMemory).where(
                 CorrectionMemory.language_code == book.language_code,
                 CorrectionMemory.book_id == book.id,
+                CorrectionMemory.scope == "book_only",
+                CorrectionMemory.status == "active",
             )
         ).all()
     )
@@ -525,45 +752,104 @@ def harvest_calibration_corrections(
             r.normalized_incorrect or normalize_lookup_form(r.incorrect_text),
             normalize_nfc(r.corrected_text).strip(),
         )
-        for r in existing_rules
+        for r in existing_book_rules
     }
+    existing_by_rule_key: dict[tuple[str, str, str | None, str | None], CorrectionMemory] = {}
+    rules_by_source_block: dict[uuid.UUID, list[CorrectionMemory]] = defaultdict(list)
+    for r in existing_book_rules:
+        r_key = (
+            normalize_nfc(r.incorrect_text).strip(),
+            normalize_nfc(r.corrected_text).strip(),
+            r.left_context,
+            r.right_context,
+        )
+        existing_by_rule_key.setdefault(r_key, r)
+        if r.source_ocr_block_id is not None:
+            rules_by_source_block[r.source_ocr_block_id].append(r)
 
     created_count = 0
-    existing_count = len(existing_rules)
+    existing_count = len(existing_book_rules)
+    now = _utcnow()
     for blk in blocks:
         latest = latest_edit_by_block.get(blk.id)
-        if latest is None:
+        # Never harvest unedited, reverted, ignored, or unvalidated auto_applied blocks.
+        if latest is None or latest.action not in ("corrected", "approved"):
+            if latest is not None and latest.action in ("reverted", "ignored"):
+                for stale_rule in rules_by_source_block.get(blk.id, []):
+                    if stale_rule.approved_count <= 1:
+                        stale_rule.status = "superseded"
             continue
+
         raw_txt = normalize_nfc(blk.raw_text).strip()
         edited_txt = normalize_nfc(latest.edited_text).strip()
         if not raw_txt or not edited_txt or raw_txt == edited_txt:
             continue
 
         pairs = extract_word_level_corrections(raw_txt, edited_txt)
-        for inc, cor, left_ctx, right_ctx in pairs:
-            ok, _ = is_safe_auto_memory_rule(inc, cor)
+        current_block_pairs: set[tuple[str, str]] = set()
+        for inc_raw, cor_raw, left_ctx, right_ctx in pairs:
+            ok, _ = is_safe_auto_memory_rule(inc_raw, cor_raw)
             if not ok:
                 continue
-            norm_inc = normalize_lookup_form(inc)
-            cor_nfc = normalize_nfc(cor).strip()
+            inc_nfc = normalize_nfc(inc_raw).strip()
+            cor_nfc = normalize_nfc(cor_raw).strip()
+            norm_inc = normalize_lookup_form(inc_nfc)
+            norm_left = normalize_nfc(left_ctx).strip() if left_ctx and left_ctx.strip() else None
+            norm_right = normalize_nfc(right_ctx).strip() if right_ctx and right_ctx.strip() else None
+            current_block_pairs.add((norm_inc, cor_nfc))
             if (blk.id, norm_inc, cor_nfc) in seen_from_block:
                 continue
-            create_correction_memory_entry(
-                db=db,
-                incorrect_text=inc,
-                corrected_text=cor,
-                left_context=left_ctx,
-                right_context=right_ctx,
-                scope="book_only",
-                book_id=book.id,
-                source_ocr_block_id=blk.id,
-                source_page_number=page_num_by_id.get(blk.book_page_id),
-                language_code=book.language_code,
-            )
+
+            rule_key = (inc_nfc, cor_nfc, norm_left, norm_right)
+            existing_match = existing_by_rule_key.get(rule_key)
+            if existing_match is not None:
+                existing_match.approved_count += 1
+                existing_match.status = "active"
+                existing_match.normalized_incorrect = norm_inc
+                existing_match.last_used_at = now
+                if existing_match.source_page_number is None:
+                    existing_match.source_page_number = page_num_by_id.get(blk.book_page_id)
+            else:
+                new_entry = CorrectionMemory(
+                    language_code=book.language_code,
+                    incorrect_text=inc_nfc,
+                    normalized_incorrect=norm_inc,
+                    corrected_text=cor_nfc,
+                    left_context=norm_left,
+                    right_context=norm_right,
+                    unit_type=classify_unit_type(inc_nfc, cor_nfc, None),
+                    scope="book_only",
+                    book_id=book.id,
+                    source_ocr_block_id=blk.id,
+                    source_page_number=page_num_by_id.get(blk.book_page_id),
+                    status="active",
+                    approved_count=1,
+                    rejected_count=0,
+                    last_used_at=now,
+                )
+                db.add(new_entry)
+                existing_by_rule_key[rule_key] = new_entry
             seen_from_block.add((blk.id, norm_inc, cor_nfc))
             created_count += 1
 
+        # Supersede stale single-block rules if this block's human edit was later revised.
+        for stale_rule in rules_by_source_block.get(blk.id, []):
+            stale_key = (
+                stale_rule.normalized_incorrect or normalize_lookup_form(stale_rule.incorrect_text),
+                normalize_nfc(stale_rule.corrected_text).strip(),
+            )
+            if stale_key not in current_block_pairs and stale_rule.approved_count <= 1:
+                stale_rule.status = "superseded"
+
     return {"created_rules": created_count, "existing_rules": existing_count}
+
+
+def harvest_calibration_corrections(
+    db: Session,
+    book: Book,
+) -> dict[str, int]:
+    """Backward-compatible wrapper harvesting human-validated rules from all approved book pages."""
+    return harvest_approved_book_corrections(db, book)
 
 
 def complete_book_calibration(db: Session, book_id: uuid.UUID) -> dict[str, Any]:
@@ -622,90 +908,101 @@ def _select_safe_candidate_for_span(
     right_ctx: str | None,
     book_id: uuid.UUID,
     lexicon: Any | None,
+    book_profile: BookLanguageProfile | None = None,
 ) -> tuple[CorrectionMemory, str, float, str] | None:
-    """Apply strict safety rules before auto-applying a learned correction to a span.
+    """Apply strict book-isolated, context-aware safety rules before auto-applying a learned correction.
 
     Safety guarantees:
-    1. Only active entries with positive net evidence (approved > rejected) and zero rejections.
-    2. Book-specific ('book_only') rules for the current book take precedence over global rules.
-    3. Conflicting targets for the same OCR word are NEVER auto-applied unless ONE target has a
-       strictly stronger surrounding-word context match ('strong').
-    4. Valid known Telugu words are NEVER blindly overwritten unless supported by a strong context
-       match or repeated book-specific evidence (approved_count >= 2, rejected_count == 0).
-    5. Cross-book global rules require repeated evidence (approved_count >= 2) to auto-apply.
+    1. Strictly book-isolated: ONLY active ``scope='book_only'`` rules for ``book_id`` with positive
+       net evidence (``approved_count > rejected_count``) and zero rejections.
+    2. Conflicting targets for the same OCR word are NEVER auto-applied unless ONE target has a
+       strictly stronger actual surrounding-word context match (``ctx_rank >= 2``) or unique
+       book-bigram support from approved pages.
+    3. Valid known Telugu words (in the Telugu lexicon OR verified in this book's approved pages)
+       are NEVER blindly overwritten globally — they require actual surrounding-word context match
+       or positive book-bigram support so context-dependent words keep their meaning.
+    4. Corrupted non-word OCR artifacts (absent from both lexicon and ``book_vocab``) apply
+       cleanly across remaining pages whenever unambiguous.
     """
     eligible = [
         c
         for c in candidates
-        if c.status == "active" and c.approved_count > c.rejected_count and c.rejected_count == 0
+        if c.status == "active"
+        and c.scope == "book_only"
+        and c.book_id == book_id
+        and c.approved_count > c.rejected_count
+        and c.rejected_count == 0
     ]
     if not eligible:
         return None
 
-    # Book-specific scope precedence: if the current book has dedicated book_only rule(s), prefer them.
-    book_specific = [c for c in eligible if c.scope == "book_only" and c.book_id == book_id]
-    pool = book_specific if book_specific else eligible
-
-    distinct_targets = {normalize_nfc(c.corrected_text).strip() for c in pool}
+    distinct_targets = {normalize_nfc(c.corrected_text).strip() for c in eligible}
     has_conflict = len(distinct_targets) > 1
 
-    scored: list[tuple[tuple[int, int, int, int], CorrectionMemory, str, int]] = []
-    for entry in pool:
+    prev_tok = left_ctx.split()[-1] if left_ctx and left_ctx.split() else None
+    next_tok = right_ctx.split()[0] if right_ctx and right_ctx.split() else None
+    source_bigram_hits = (
+        book_profile.bigram_support(prev_tok, span_core, next_tok)
+        if book_profile is not None and " " not in span_core
+        else 0
+    )
+
+    scored: list[tuple[tuple[int, int, int], CorrectionMemory, str, int, int]] = []
+    for entry in eligible:
         ctx_label, ctx_rank = _context_score(entry, left_ctx, right_ctx, book_id)
-        is_book_rule = 1 if (entry.scope == "book_only" and entry.book_id == book_id) else 0
-        same_book = 1 if entry.book_id == book_id else 0
-        scored.append(((ctx_rank, is_book_rule, same_book, entry.approved_count), entry, ctx_label, ctx_rank))
+        target_text = normalize_nfc(entry.corrected_text).strip()
+        bigram_hits = (
+            book_profile.bigram_support(prev_tok, target_text, next_tok)
+            if book_profile is not None and " " not in target_text
+            else 0
+        )
+        scored.append(((ctx_rank, bigram_hits, entry.approved_count), entry, ctx_label, ctx_rank, bigram_hits))
     scored.sort(key=lambda item: item[0], reverse=True)
 
-    best_tuple, best_entry, best_ctx_label, best_ctx_rank = scored[0]
-    _ = best_tuple
+    _best_tuple, best_entry, best_ctx_label, best_ctx_rank, best_bigram_hits = scored[0]
 
-    # Safety Rule 3: Conflict handling — only resolve via strictly stronger context match.
+    # Safety Rule 2: Conflict handling — require strictly stronger actual context or unique bigram support.
     if has_conflict:
-        if best_ctx_label != "strong":
-            return None
         best_target = normalize_nfc(best_entry.corrected_text).strip()
-        for _score, other_entry, _other_label, other_rank in scored[1:]:
-            if normalize_nfc(other_entry.corrected_text).strip() != best_target:
-                if other_rank >= best_ctx_rank:
-                    return None
-                break
+        competing = [
+            (other_rank, other_bg)
+            for _sc, other_entry, _ol, other_rank, other_bg in scored[1:]
+            if normalize_nfc(other_entry.corrected_text).strip() != best_target
+        ]
+        max_other_rank = max((r for r, _ in competing), default=0)
+        max_other_bg = max((bg for _, bg in competing), default=0)
 
-    # Safety Rule 5: Evidence threshold for cross-book global rules vs same-book rules.
-    is_same_book = best_entry.book_id == book_id
-    if not is_same_book and best_entry.approved_count < 2:
-        return None
+        context_wins = best_ctx_rank >= 2 and best_ctx_rank > max_other_rank
+        bigram_wins = best_bigram_hits > 0 and max_other_bg == 0 and source_bigram_hits == 0
+        if not (context_wins or bigram_wins):
+            return None
 
-    # Safety Rule 4: Do not blindly overwrite a valid known Telugu word.
-    is_known_valid = False
+    # Safety Rule 3: Never blindly overwrite a valid Telugu word or verified book vocabulary word.
+    in_lexicon = False
     if lexicon is not None and getattr(lexicon, "words", None) and " " not in span_core:
         try:
-            is_known_valid = bool(lexicon.is_known_word(span_core))
+            in_lexicon = bool(lexicon.is_known_word(span_core))
         except Exception:
-            is_known_valid = False
+            in_lexicon = False
+    in_book_vocab = bool(book_profile is not None and " " not in span_core and book_profile.has_word(span_core))
+    is_known_valid = in_lexicon or in_book_vocab
 
     if is_known_valid:
-        strong_ctx = best_ctx_label == "strong"
-        strong_book_evidence = (
-            best_entry.scope == "book_only"
-            and is_same_book
-            and best_entry.approved_count >= 2
-            and best_entry.rejected_count == 0
+        has_actual_context = best_ctx_rank >= 2 and (
+            source_bigram_hits == 0 or best_ctx_rank >= 3 or best_bigram_hits > source_bigram_hits
         )
-        if not (strong_ctx or strong_book_evidence):
+        has_unique_bigram = best_bigram_hits > 0 and source_bigram_hits == 0
+        if not (has_actual_context or has_unique_bigram):
             return None
 
     reliability = compute_reliability_score(
         best_entry.approved_count,
         best_entry.rejected_count,
-        has_conflict=has_conflict and best_ctx_label != "strong",
+        has_conflict=has_conflict and best_ctx_rank < 2,
     )
-    reason = (
-        f"Book calibration rule ({best_ctx_label} context)"
-        if is_same_book
-        else f"Global memory rule ({best_ctx_label} context, +{best_entry.approved_count})"
-    )
-    return best_entry, best_ctx_label, reliability, reason
+    ctx_desc = best_ctx_label if best_ctx_rank >= 2 else ("book_bigram" if best_bigram_hits > 0 else "book_word")
+    reason = f"Book calibration rule ({ctx_desc} context)"
+    return best_entry, ctx_desc, reliability, reason
 
 
 def apply_learned_corrections_to_page_blocks(
@@ -716,10 +1013,11 @@ def apply_learned_corrections_to_page_blocks(
     blocks: list[OCRBlock],
     lexicon_path: Path | None = None,
 ) -> int:
-    """Safely apply learned calibration & memory corrections to newly OCR'd page blocks.
+    """Safely apply strictly book-isolated learned corrections & patterns to newly OCR'd page blocks.
 
-    Never mutates ``ocr_blocks.raw_text``. Persists append-only ``ReviewEdit(action='auto_applied')``
-    rows with structured ``applied_rules`` provenance and updates the human draft version so
+    Never mutates ``ocr_blocks.raw_text`` and never writes unvalidated auto-applied text into
+    ``DocumentTextBlock`` (``origin='human_approved'``). Persists append-only
+    ``ReviewEdit(action='auto_applied')`` rows with structured ``applied_rules`` provenance so
     reviewers can inspect, approve, revert, or reject any auto-applied correction.
     """
     if not blocks:
@@ -729,21 +1027,22 @@ def apply_learned_corrections_to_page_blocks(
         db.scalars(
             select(CorrectionMemory).where(
                 CorrectionMemory.language_code == book.language_code,
+                CorrectionMemory.book_id == book.id,
+                CorrectionMemory.scope == "book_only",
                 CorrectionMemory.status == "active",
                 CorrectionMemory.approved_count > CorrectionMemory.rejected_count,
-                or_(
-                    CorrectionMemory.scope == "global_suggestion",
-                    CorrectionMemory.book_id == book.id,
-                ),
+                CorrectionMemory.rejected_count == 0,
             )
         ).all()
     )
     if not active_entries:
         return 0
 
-    by_incorrect, _books_by_pair = build_suggestion_index(active_entries, book.id)
+    by_incorrect, _books_by_pair = build_suggestion_index(active_entries, book.id, include_global=False)
     if not by_incorrect:
         return 0
+
+    book_profile = build_book_language_profile(db, book)
 
     # Lazily load Telugu lexicon for valid-word protection and optional book char-pattern recovery.
     lexicon = None
@@ -763,7 +1062,6 @@ def apply_learned_corrections_to_page_blocks(
         min_distinct_words=2,
     )
 
-    version: DocumentTextVersion | None = None
     auto_applied_blocks = 0
     used_entry_ids: set[uuid.UUID] = set()
 
@@ -781,7 +1079,7 @@ def apply_learned_corrections_to_page_blocks(
         applied_rules: list[dict[str, Any]] = []
         consumed_word_indices: set[int] = set()
 
-        # Pass 1: Word & phrase memory rules (longest n-gram first, up to 3 tokens).
+        # Pass 1: Book-specific word & phrase memory rules (longest n-gram first, up to 3 tokens).
         idx = 0
         while idx < len(tokens):
             matched_len = 0
@@ -795,14 +1093,29 @@ def apply_learned_corrections_to_page_blocks(
                 lead_punct = ""
                 trail_punct = ""
                 lookup_key = span_nfc
+                matched_exact = False
                 candidates = by_incorrect.get(lookup_key)
+                if candidates:
+                    matched_exact = True
+                    _, core_span, _ = _strip_edge_punctuation(span_nfc)
+                else:
+                    joiner_span = strip_telugu_joiners_for_lookup(span_nfc)
+                    if joiner_span != span_nfc:
+                        candidates = by_incorrect.get(joiner_span)
+                        if candidates:
+                            lookup_key = joiner_span
+                            matched_exact = True
+                            _, core_span, _ = _strip_edge_punctuation(span_nfc)
                 if not candidates:
                     lead_punct, core_span, trail_punct = _strip_edge_punctuation(span_nfc)
                     if core_span and core_span != span_nfc:
                         lookup_key = core_span
                         candidates = by_incorrect.get(lookup_key)
-                else:
-                    _, core_span, _ = _strip_edge_punctuation(span_nfc)
+                    if not candidates and core_span:
+                        joiner_core = strip_telugu_joiners_for_lookup(core_span)
+                        if joiner_core and joiner_core != core_span:
+                            lookup_key = joiner_core
+                            candidates = by_incorrect.get(lookup_key)
 
                 if not candidates:
                     continue
@@ -816,12 +1129,19 @@ def apply_learned_corrections_to_page_blocks(
                     right_ctx=right_ctx,
                     book_id=book.id,
                     lexicon=lexicon,
+                    book_profile=book_profile,
                 )
                 if selected is None:
                     continue
 
                 entry, ctx_label, reliability, reason = selected
-                replacement_span = f"{lead_punct}{entry.corrected_text}{trail_punct}"
+                replacement_span = build_replacement_span(
+                    span_nfc=span_nfc,
+                    lead_punct=lead_punct,
+                    trail_punct=trail_punct,
+                    entry=entry,
+                    matched_exact=matched_exact,
+                )
                 if normalize_nfc(replacement_span) == span_nfc:
                     continue
 
@@ -851,7 +1171,9 @@ def apply_learned_corrections_to_page_blocks(
             idx += matched_len if matched_len > 0 else 1
 
         # Pass 2: Recurring book-specific character confusion patterns on unknown Telugu words.
-        if book_char_patterns and lexicon is not None and getattr(lexicon, "words", None):
+        # Protects book_vocab & lexicon words; recovers book character/place names & classical vocab first.
+        if book_char_patterns:
+            has_lex = lexicon is not None and bool(getattr(lexicon, "words", None))
             for w_idx, part_idx in enumerate(word_slots):
                 if w_idx in consumed_word_indices:
                     continue
@@ -859,43 +1181,65 @@ def apply_learned_corrections_to_page_blocks(
                 lead_p, core, trail_p = _strip_edge_punctuation(normalize_nfc(tok))
                 if not core or len(core) < 4 or not _TELUGU_WORD_RE.fullmatch(core):
                     continue
-                if lexicon.is_known_word(core):
+                # Preserve classical/author words already verified on this book's approved pages.
+                if book_profile.has_word(core):
                     continue
-                pattern_candidates: list[tuple[int, str, dict[str, Any]]] = []
+                if has_lex and lexicon.is_known_word(core):
+                    continue
+
+                vocab_candidates: list[tuple[int, str, dict[str, Any]]] = []
+                lex_candidates: list[tuple[int, str, dict[str, Any]]] = []
                 for pat in book_char_patterns[:6]:
                     f_seq = pat["from_seq"]
                     t_seq = pat["to_seq"]
                     if f_seq not in core:
                         continue
-                    # Try single occurrence replacement at each matching offset.
                     start_pos = 0
                     while True:
                         pos = core.find(f_seq, start_pos)
                         if pos == -1:
                             break
                         cand = core[:pos] + t_seq + core[pos + len(f_seq) :]
-                        if cand != core and lexicon.has_exact(cand):
-                            weight = int(lexicon.words.get(cand, 0))
-                            if weight >= 15:
-                                pattern_candidates.append((weight, cand, pat))
+                        if cand != core:
+                            book_match = book_profile.lookup_word(cand)
+                            if book_match is not None:
+                                vocab_candidates.append((book_profile.book_vocab[book_match], book_match, pat))
+                            elif has_lex and lexicon.has_exact(cand):
+                                weight = int(lexicon.words.get(cand, 0))
+                                if weight >= 15:
+                                    lex_candidates.append((weight, cand, pat))
                         start_pos = pos + 1
-                unique_words = {c[1] for c in pattern_candidates}
-                if len(unique_words) == 1:
-                    best_weight, best_word, best_pat = max(pattern_candidates, key=lambda x: x[0])
-                    _ = best_weight
-                    parts[part_idx] = f"{lead_p}{best_word}{trail_p}"
+
+                chosen_word: str | None = None
+                chosen_pat: dict[str, Any] | None = None
+                chosen_source = "lexicon"
+                unique_vocab = {c[1] for c in vocab_candidates}
+                if len(unique_vocab) == 1:
+                    _, chosen_word, chosen_pat = max(vocab_candidates, key=lambda x: x[0])
+                    chosen_source = "book_vocab"
+                elif not unique_vocab:
+                    unique_lex = {c[1] for c in lex_candidates}
+                    if len(unique_lex) == 1:
+                        _, chosen_word, chosen_pat = max(lex_candidates, key=lambda x: x[0])
+
+                if chosen_word is not None and chosen_pat is not None:
+                    parts[part_idx] = f"{lead_p}{chosen_word}{trail_p}"
                     applied_rules.append(
                         {
                             "correction_id": None,
                             "original": core,
-                            "replacement": best_word,
+                            "replacement": chosen_word,
                             "scope": "book_only",
                             "unit_type": "char_pattern",
-                            "context_match": "book_pattern",
-                            "confidence": 0.91,
+                            "context_match": "book_vocab_pattern" if chosen_source == "book_vocab" else "book_pattern",
+                            "confidence": 0.94 if chosen_source == "book_vocab" else 0.91,
                             "reason": (
-                                f"Book calibration char pattern ({best_pat['from_seq']}→{best_pat['to_seq']}, "
-                                f"seen in {best_pat['occurrences']} words)"
+                                f"Book char pattern → verified book vocabulary "
+                                f"({chosen_pat['from_seq']}→{chosen_pat['to_seq']}, "
+                                f"seen in {chosen_pat['occurrences']} words)"
+                                if chosen_source == "book_vocab"
+                                else f"Book calibration char pattern ({chosen_pat['from_seq']}→{chosen_pat['to_seq']}, "
+                                f"seen in {chosen_pat['occurrences']} words)"
                             ),
                         }
                     )
@@ -907,9 +1251,7 @@ def apply_learned_corrections_to_page_blocks(
         if normalize_nfc(updated_text).strip() == original_text.strip():
             continue
 
-        if version is None:
-            version = _get_or_create_human_draft_version(db, book.id)
-
+        # Persist strictly as append-only auto_applied ReviewEdit (never pollute human_approved DocumentTextBlock).
         db.add(
             ReviewEdit(
                 ocr_block_id=blk.id,
@@ -921,25 +1263,6 @@ def apply_learned_corrections_to_page_blocks(
                 applied_rules=applied_rules,
             )
         )
-        existing_doc_blk = db.scalars(
-            select(DocumentTextBlock).where(
-                DocumentTextBlock.version_id == version.id,
-                DocumentTextBlock.ocr_block_id == blk.id,
-            )
-        ).first()
-        if existing_doc_blk is None:
-            db.add(
-                DocumentTextBlock(
-                    version_id=version.id,
-                    book_page_id=page.id,
-                    ocr_block_id=blk.id,
-                    final_text=updated_text,
-                    reading_order=blk.reading_order if blk.reading_order is not None else blk.block_index,
-                    block_role="paragraph",
-                )
-            )
-        else:
-            existing_doc_blk.final_text = updated_text
         auto_applied_blocks += 1
 
     if used_entry_ids:
@@ -1072,12 +1395,11 @@ def reapply_calibration_rules_to_unreviewed_pages(
         db.scalar(
             select(func.count(CorrectionMemory.id)).where(
                 CorrectionMemory.language_code == book.language_code,
+                CorrectionMemory.book_id == book.id,
+                CorrectionMemory.scope == "book_only",
                 CorrectionMemory.status == "active",
                 CorrectionMemory.approved_count > CorrectionMemory.rejected_count,
-                or_(
-                    CorrectionMemory.scope == "global_suggestion",
-                    CorrectionMemory.book_id == book.id,
-                ),
+                CorrectionMemory.rejected_count == 0,
             )
         )
         or 0

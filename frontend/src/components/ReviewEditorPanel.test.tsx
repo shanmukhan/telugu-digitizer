@@ -126,7 +126,7 @@ describe("ReviewEditorPanel", () => {
     await waitFor(() => {
       expect(onSaveEdit).toHaveBeenCalledWith("blk-1", "తెలుగు పుస్తకం", "corrected", undefined, {
         addToMemory: true,
-        memoryScope: "global_suggestion",
+        memoryScope: "book_only",
         correctionType: undefined,
       });
     });
@@ -367,7 +367,7 @@ describe("ReviewEditorPanel", () => {
           edited_text: "తెలుగు పుస్తకం",
           action: "corrected",
           add_to_correction_memory: true,
-          memory_scope: "global_suggestion",
+          memory_scope: "book_only",
         }),
       ]);
     });

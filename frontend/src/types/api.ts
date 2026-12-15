@@ -85,6 +85,8 @@ export interface BookCalibrationStatus {
   conflicting_rules_count: number;
   auto_applied_blocks_count: number;
   newly_harvested_rules_count?: number;
+  approved_reference_pages_count?: number;
+  book_vocab_size?: number;
 }
 
 export interface CalibrationRunResult extends OCRRunCreateResult {

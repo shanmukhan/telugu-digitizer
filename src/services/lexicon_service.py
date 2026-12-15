@@ -704,12 +704,16 @@ def _sentence_context_signature(
     book_id: uuid.UUID,
     language_code: str,
 ) -> tuple[Any, ...]:
-    """Compute a fast sub-millisecond freshness signature for cached bigram context models."""
+    """Compute a fast sub-millisecond freshness signature for book-isolated bigram context models."""
     block_cnt = db.scalar(
         select(func.count(DocumentTextBlock.id))
         .join(DocumentTextVersion, DocumentTextBlock.version_id == DocumentTextVersion.id)
-        .join(Book, DocumentTextVersion.book_id == Book.id)
-        .where(Book.language_code == language_code, DocumentTextBlock.block_role != "ignore")
+        .join(BookPage, DocumentTextBlock.book_page_id == BookPage.id)
+        .where(
+            DocumentTextVersion.book_id == book_id,
+            BookPage.review_status == "approved",
+            DocumentTextBlock.block_role != "ignore",
+        )
     )
     corr_cnt, corr_sum = db.execute(
         select(
@@ -718,7 +722,7 @@ def _sentence_context_signature(
         ).where(
             CorrectionMemory.language_code == language_code,
             CorrectionMemory.status == "active",
-            or_(CorrectionMemory.scope == "global_suggestion", CorrectionMemory.book_id == book_id),
+            CorrectionMemory.book_id == book_id,
         )
     ).one()
     cw_cnt, cw_max_ts = db.execute(
@@ -745,7 +749,7 @@ def build_sentence_context_model(
     max_global_blocks: int = 15_000,
     use_cache: bool = True,
 ) -> SentenceContextModel:
-    """Build or return a cached in-memory Telugu vocabulary & bigram model from PostgreSQL."""
+    """Build or return a cached book-isolated Telugu vocabulary & bigram model from PostgreSQL."""
     bind = db.get_bind()
     bind_key = str(getattr(bind, "url", "")) if bind is not None else ""
     cache_key = (f"{bind_key}:{language_code}:{max_global_blocks}", str(book_id))
@@ -759,13 +763,14 @@ def build_sentence_context_model(
 
     model = SentenceContextModel()
 
-    # Harvest human-verified DocumentTextBlocks across books (weighting current book higher).
+    # Harvest strictly human-approved DocumentTextBlocks for THIS book (never cross-book or unapproved drafts).
     rows = db.execute(
         select(DocumentTextBlock.final_text, DocumentTextVersion.book_id)
         .join(DocumentTextVersion, DocumentTextBlock.version_id == DocumentTextVersion.id)
-        .join(Book, DocumentTextVersion.book_id == Book.id)
+        .join(BookPage, DocumentTextBlock.book_page_id == BookPage.id)
         .where(
-            Book.language_code == language_code,
+            DocumentTextVersion.book_id == book_id,
+            BookPage.review_status == "approved",
             DocumentTextBlock.block_role != "ignore",
         )
         .order_by(DocumentTextBlock.created_at.desc())
@@ -774,28 +779,25 @@ def build_sentence_context_model(
     for final_text, row_book_id in rows:
         if not final_text:
             continue
-        same_book = row_book_id == book_id
-        model.add_sentence(final_text, same_book=same_book, weight=3 if same_book else 1)
+        _ = row_book_id
+        model.add_sentence(final_text, same_book=True, weight=3)
 
-    # Also harvest verified spans & contexts from active correction_memory relevant to this book.
+    # Also harvest verified spans & contexts from active correction_memory belonging strictly to this book.
     corr_rows = db.scalars(
         select(CorrectionMemory).where(
             CorrectionMemory.language_code == language_code,
             CorrectionMemory.status == "active",
-            or_(
-                CorrectionMemory.scope == "global_suggestion",
-                CorrectionMemory.book_id == book_id,
-            ),
+            CorrectionMemory.book_id == book_id,
             CorrectionMemory.approved_count > CorrectionMemory.rejected_count,
+            CorrectionMemory.rejected_count == 0,
         )
     ).all()
     for corr in corr_rows:
-        same_book = corr.book_id == book_id
         model.add_correction_context(
             corr.corrected_text,
             corr.left_context,
             corr.right_context,
-            same_book=same_book,
+            same_book=True,
             weight=max(2, corr.approved_count),
         )
 
@@ -853,7 +855,17 @@ def _autocorrect_single_block(
                 if sug["approved_count"] <= sug["rejected_count"]:
                     continue
                 if sug["context_match"] not in ("strong", "medium"):
-                    continue
+                    _, inc_core, _ = _strip_edge_punct(normalize_nfc(str(sug.get("incorrect_text") or "")))
+                    allow_book_artifact = (
+                        sug.get("scope") == "book_only"
+                        and sug.get("context_match") == "none"
+                        and sug.get("rejected_count", 0) == 0
+                        and bool(inc_core)
+                        and " " not in inc_core
+                        and not lexicon.is_known_word(inc_core, context_model)
+                    )
+                    if not allow_book_artifact:
+                        continue
                 if not sug.get("proposed_block_text") or sug["proposed_block_text"] == working_text:
                     continue
                 chosen = sug

@@ -945,7 +945,7 @@ export function ReviewEditorPanel({
     ) => {
       const prevText = block.current_text;
       const addMem = action === "corrected" && (rememberByBlock[block.block_id] ?? true);
-      const scope = scopeByBlock[block.block_id] ?? "global_suggestion";
+      const scope = scopeByBlock[block.block_id] ?? "book_only";
       const cType = typeByBlock[block.block_id] || undefined;
       const effectiveRole = overrideRole ?? roleByBlock[block.block_id] ?? block.block_role;
       const opts: SaveEditOptions = {
@@ -988,7 +988,7 @@ export function ReviewEditorPanel({
         action: roleVal === "ignore" ? "ignored" : isTextChanged ? "corrected" : "approved",
         block_role: roleVal,
         add_to_correction_memory: isTextChanged ? (rememberByBlock[b.block_id] ?? true) : false,
-        memory_scope: scopeByBlock[b.block_id] ?? "global_suggestion",
+        memory_scope: scopeByBlock[b.block_id] ?? "book_only",
         correction_type: typeByBlock[b.block_id] || undefined,
         review_note: hasAutoChanges ? "Auto-correct reviewed & batch-approved" : undefined,
       };
@@ -1680,7 +1680,7 @@ export function ReviewEditorPanel({
               isFlashing={block.block_id === flashingBlockId}
               isBusy={busyBlockId === block.block_id || busyBatchApprove}
               remember={rememberByBlock[block.block_id] ?? true}
-              scope={scopeByBlock[block.block_id] ?? "global_suggestion"}
+              scope={scopeByBlock[block.block_id] ?? "book_only"}
               correctionType={typeByBlock[block.block_id] ?? ""}
               autoCorrectChanges={autoCorrectByBlock[block.block_id]}
               primaryEngine={review.primary_engine}

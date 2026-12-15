@@ -297,3 +297,23 @@ All colours are CSS custom properties in `:root` of `frontend/src/styles/app.css
   - `tests/test_calibration_and_word_memory.py` (`test_inferred_calibration_and_remaining_start_skips_already_ocred_pages`)
   - `frontend/src/components/CalibrationAndSwitchBook.test.tsx` (uncovered-page advance + no false front-matter label + digital cover hint + `OcrRunnerDrawer` consistent range & single Re-apply test)
 
+---
+
+## 14. 2026-12-15 — Book-Specific OCR Correction Learning Audit & Fixes
+
+Full audit and design plan documented in [20-book-ocr-learning-audit-and-plan.md](20-book-ocr-learning-audit-and-plan.md).
+
+### Root Causes Identified
+1. Standard `POST /api/v1/books/{id}/ocr-runs`, custom range OCR, single-page OCR, and resumed runs defaulted `apply_calibration_corrections=False` and skipped `apply_learned_corrections_to_page_blocks()`.
+2. `harvest_calibration_corrections()` only scanned `[cal_start..cal_end]`, ignored `BookPage.review_status == "approved"`, and filtered `ReviewEdit.action` before picking the latest edit (resurrecting reverted edits).
+3. Default `memory_scope="global_suggestion"` across UI/backend plus cross-book `global_suggestion` auto-application and cross-book `SentenceContextModel` queries allowed corrections from Book B to leak into Book A.
+4. `apply_learned_corrections_to_page_blocks()` wrote unreviewed `auto_applied` text into `DocumentTextBlock(origin="human_approved")`, polluting training/context state before human validation.
+5. `_context_score()` inflated context-free same-book matches to `"medium"`, `_select_safe_candidate_for_span()` bypassed valid-word protection at `approved_count >= 2`, and Pass 2 lacked a book-specific approved vocabulary (`book_vocab`) to protect classical spellings and recover book-specific character/place names.
+
+### Fixes Implemented
+- **Book-specific language profile & approved-page harvesting (`src/services/calibration_service.py`):** Added `BookLanguageProfile`, `build_book_language_profile()`, `book_has_learned_knowledge()`, and `harvest_approved_book_corrections()` scanning all `BookPage.review_status == "approved"` pages incrementally, using the true latest `ReviewEdit` across all actions, diffing immutable `raw_text → approved_text`, superseding stale single-block rules, and protecting/recovering `book_vocab` in Pass 2.
+- **Strict book isolation (`src/services/calibration_service.py`, `src/services/review_service.py`, `src/services/lexicon_service.py`, `src/api/schemas.py`, `frontend/src/App.tsx`, `frontend/src/components/ReviewEditorPanel.tsx`):** Defaulted `memory_scope` to `"book_only"`, restricted automatic post-OCR application strictly to `book_id == book.id` & `scope == "book_only"`, and isolated `build_sentence_context_model()` to approved pages of `book_id`.
+- **Context-aware disambiguation & joiner lookup (`src/services/correction_service.py`, `src/services/calibration_service.py`):** Separated no-context same-book rank (`"none", 1`) from actual neighbor matches (`>= 2`), removed the blind `approved_count >= 2` valid-word bypass (requiring surrounding-word context or unique book-bigram support), added joiner-stripped lookup fallback, and added `build_replacement_span()`.
+- **Auto-enabled across all subsequent OCR runs, resumes & restarts (`src/services/ocr_service.py`, `src/api/schemas.py`, `frontend/src/App.tsx`):** Changed `OCRRunCreateRequest.apply_calibration_corrections` default to `None` (auto-enabled whenever approved reference pages or active book rules exist, unless explicitly `False`), harvested incrementally on page approval and OCR run start/execution, and prevented unapproved `auto_applied` rows from writing into `DocumentTextBlock`.
+- **Automated E2E verification:** Added `tests/test_book_ocr_learning_e2e.py` (all 7 scenarios: basic 5-page learning, repeated mistakes + book names + classical style, strict book isolation, application restart, context-aware valid-word protection, incremental learning from page 6 → 7, and negative test for unapproved drafts/reverts/`auto_applied`).
+

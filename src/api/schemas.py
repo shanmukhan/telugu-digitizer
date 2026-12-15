@@ -104,6 +104,8 @@ class BookCalibrationStatusResponse(BaseModel):
     conflicting_rules_count: int = 0
     auto_applied_blocks_count: int = 0
     newly_harvested_rules_count: int = 0
+    approved_reference_pages_count: int = 0
+    book_vocab_size: int = 0
 
 
 class CalibrationStartRequest(BaseModel):
@@ -240,7 +242,7 @@ class OCRRunCreateRequest(BaseModel):
     tesseract_psm: int = Field(default=6, ge=0, le=13)
     include_digital_text_pages: bool = False
     force_rerun: bool = False
-    apply_calibration_corrections: bool = False
+    apply_calibration_corrections: bool | None = None
 
 
 class OCRRunCreateResponse(BaseModel):
@@ -406,7 +408,7 @@ class BlockEditRequest(BaseModel):
     review_note: str | None = Field(default=None, max_length=1_000)
     reviewer_id: str | None = Field(default=None, max_length=100)
     add_to_correction_memory: bool = False
-    memory_scope: str = Field(default="global_suggestion", max_length=32)
+    memory_scope: str = Field(default="book_only", max_length=32)
     correction_type: str | None = Field(default=None, max_length=32)
     incorrect_span: str | None = Field(default=None, max_length=500)
     corrected_span: str | None = Field(default=None, max_length=500)
@@ -457,7 +459,7 @@ class BatchBlockEditItem(BaseModel):
     review_note: str | None = Field(default=None, max_length=1_000)
     reviewer_id: str | None = Field(default=None, max_length=100)
     add_to_correction_memory: bool = True
-    memory_scope: str = Field(default="global_suggestion", max_length=32)
+    memory_scope: str = Field(default="book_only", max_length=32)
     correction_type: str | None = Field(default=None, max_length=32)
 
 

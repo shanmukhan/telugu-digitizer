@@ -72,15 +72,14 @@ Each book tracks an explicit lifecycle (`books.processing_state`, combined with 
 
 ### Auto-Application Safety Rules
 
-Before `apply_learned_corrections_to_page_blocks()` auto-applies a rule on remaining pages:
+Before `apply_learned_corrections_to_page_blocks()` auto-applies a rule on subsequent pages:
 
-1. **Raw OCR Immutability**: `ocr_blocks.raw_text` is never modified; auto-applied text is stored via append-only `ReviewEdit(action="auto_applied")` with `applied_rules` provenance.
-2. **Valid Word Guard**: Known valid Telugu dictionary words are **not** blindly replaced unless supported by a strong surrounding-context match or repeated book-specific confirmation (`approved_count >= 2`, `rejected_count == 0`).
-3. **Conflict Guard**: When multiple active corrections exist for the same OCR word, auto-application is **skipped** unless one candidate has a strictly stronger `strong` surrounding-word context match.
-4. **Scope Precedence & Evidence Threshold**:
-   - Book-specific (`book_only`) rules take precedence over `global_suggestion` rules within the same book.
-   - Cross-book `global_suggestion` rules require `approved_count >= 2` and `rejected_count == 0` before auto-applying.
-5. **Full Auditability & Rejection Learning**: Reverting an auto-applied correction with **Revert & Reject Rule** increments `rejected_count` on the rule and stops it from auto-applying on future pages.
+1. **Raw OCR & Human-Approved Isolation**: `ocr_blocks.raw_text` is never modified, and unvalidated `auto_applied` text is stored strictly via append-only `ReviewEdit(action="auto_applied")` rows with `applied_rules` provenance (never written into `DocumentTextBlock(origin="human_approved")` until human approval/edit).
+2. **Strict Book Isolation**: Automatic post-OCR application loads **only** active zero-rejection `scope="book_only"` rules belonging to the current `book_id` (and manual edits default to `memory_scope="book_only"`). Cross-book `global_suggestion` rules never auto-apply into another book.
+3. **Approved-Page Harvesting & Book Language Profile**: `harvest_approved_book_corrections()` harvests human-validated diffs (`raw_text → approved_text`) from **all** pages with `review_status == "approved"` (both initial calibration pages and incrementally approved later pages), skipping reverted, ignored, or unvalidated `auto_applied` blocks. `build_book_language_profile()` builds a per-book vocabulary (`book_vocab`) and bigram model to protect classical Telugu spellings/author style and recover book-specific character/place names via recurring char patterns.
+4. **Context-Aware Valid-Word & Conflict Guards**: Known valid Telugu words (in the Telugu lexicon or `book_vocab`) are **never** blindly overwritten globally without surrounding-word context or book-bigram support. Conflicting targets resolve only when one candidate has strictly stronger actual surrounding-word context (`ctx_rank >= 2`) or unique book-bigram support.
+5. **Auto-Enabled Across Subsequent Runs & Restarts**: `POST /api/v1/books/{book_id}/ocr-runs` (`apply_calibration_corrections=None` default) and resumed runs automatically harvest and apply book-specific learning from PostgreSQL whenever approved reference pages or active book rules exist (unless explicitly disabled, e.g., during the initial calibration batch).
+6. **Full Auditability & Feedback Learning**: Approving an `auto_applied` block (single or batch) increments `approved_count`; reverting with **Revert & Reject Rule** or overriding it with different text increments `rejected_count` and stops it from auto-applying on future pages.
 
 ---
 
