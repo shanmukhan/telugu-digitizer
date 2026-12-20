@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import logging
 import re
+import threading
 import uuid
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -12,11 +13,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.orm import Session
 
 from src.api.errors import AppError
-from src.common.cache_state import bump_sentence_context_epoch
+from src.common.cache_state import bump_sentence_context_epoch, current_sentence_context_epoch
 from src.common.logging_utils import log_event
 from src.core.config import AppSettings
 from src.db.models import (
@@ -31,6 +32,7 @@ from src.db.models import (
 )
 from src.evaluation.metrics import normalize_nfc
 from src.services.correction_service import (
+    CachedCorrectionRule,
     _context_score,
     _strip_edge_punctuation,
     build_replacement_span,
@@ -129,12 +131,119 @@ class BookLanguageProfile:
         return hits
 
 
-def build_book_language_profile(db: Session, book: Book) -> BookLanguageProfile:
-    """Build a fresh per-book vocabulary & bigram profile strictly from approved pages & book rules.
+_BOOK_PROFILE_LOCK = threading.Lock()
+_BOOK_PROFILE_CACHE: dict[tuple[str, str, str], tuple[tuple[Any, ...], BookLanguageProfile]] = {}
+_MAX_CACHED_BOOK_PROFILES = 32
+
+
+@dataclass
+class BookLearningContext:
+    """Precomputed book-isolated learning bundle reused across pages of an OCR run or reapply pass."""
+
+    book_id: uuid.UUID
+    language_code: str
+    signature: tuple[Any, ...]
+    active_entries: list[CachedCorrectionRule]
+    by_incorrect: dict[str, list[Any]]
+    book_profile: BookLanguageProfile
+    book_char_patterns: list[dict[str, Any]]
+    lexicon: Any | None
+
+
+def _book_learning_signature(
+    db: Session,
+    book_id: uuid.UUID,
+    language_code: str,
+) -> tuple[Any, ...]:
+    """Compute a fast sub-millisecond freshness signature for a book's approved pages & learned rules."""
+    approved_cnt, approved_sum = db.execute(
+        select(
+            func.count(BookPage.id),
+            func.coalesce(func.sum(BookPage.page_number), 0),
+        ).where(
+            BookPage.book_id == book_id,
+            BookPage.review_status == "approved",
+        )
+    ).one()
+    edit_cnt, max_edit_ts = db.execute(
+        select(
+            func.count(ReviewEdit.id),
+            func.max(ReviewEdit.created_at),
+        )
+        .join(OCRBlock, ReviewEdit.ocr_block_id == OCRBlock.id)
+        .join(BookPage, OCRBlock.book_page_id == BookPage.id)
+        .where(
+            BookPage.book_id == book_id,
+            BookPage.review_status == "approved",
+        )
+    ).one()
+    rule_cnt, sum_app, sum_rej, max_upd = db.execute(
+        select(
+            func.count(CorrectionMemory.id),
+            func.coalesce(func.sum(CorrectionMemory.approved_count), 0),
+            func.coalesce(func.sum(CorrectionMemory.rejected_count), 0),
+            func.max(CorrectionMemory.updated_at),
+        ).where(
+            CorrectionMemory.language_code == language_code,
+            CorrectionMemory.book_id == book_id,
+            CorrectionMemory.scope == "book_only",
+            CorrectionMemory.status == "active",
+        )
+    ).one()
+    return (
+        current_sentence_context_epoch(),
+        int(approved_cnt or 0),
+        int(approved_sum or 0),
+        int(edit_cnt or 0),
+        max_edit_ts.isoformat() if max_edit_ts is not None else "",
+        int(rule_cnt or 0),
+        int(sum_app or 0),
+        int(sum_rej or 0),
+        max_upd.isoformat() if max_upd is not None else "",
+    )
+
+
+def _acquire_book_harvest_lock(db: Session, book_id: uuid.UUID) -> None:
+    """Serialize concurrent per-book correction harvesting on PostgreSQL via transaction advisory lock."""
+    bind = db.get_bind()
+    if bind is None or getattr(bind.dialect, "name", "") != "postgresql":
+        return
+    try:
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+            {"lock_key": f"telugu_digitizer:harvest:{book_id}"},
+        )
+    except Exception:
+        # Never break non-PG / restricted test connections.
+        pass
+
+
+def build_book_language_profile(
+    db: Session,
+    book: Book,
+    *,
+    use_cache: bool = True,
+    signature_override: tuple[Any, ...] | None = None,
+) -> BookLanguageProfile:
+    """Build or return a signature-cached per-book vocabulary & bigram profile strictly from approved pages & book rules.
 
     Never includes unapproved draft pages, unvalidated ``auto_applied`` blocks, or data from
     other books.
     """
+    bind = db.get_bind()
+    bind_key = str(getattr(bind, "url", "")) if bind is not None else ""
+    cache_key = (bind_key, str(book.id), book.language_code)
+    signature = (
+        signature_override
+        if signature_override is not None
+        else _book_learning_signature(db, book.id, book.language_code)
+    )
+    if use_cache:
+        with _BOOK_PROFILE_LOCK:
+            cached = _BOOK_PROFILE_CACHE.get(cache_key)
+            if cached is not None and cached[0] == signature:
+                return cached[1]
+
     profile = BookLanguageProfile(book_id=book.id)
 
     approved_pages = list(
@@ -239,7 +348,101 @@ def build_book_language_profile(db: Session, book: Book) -> BookLanguageProfile:
                 if r_toks:
                     profile.right_bigrams[(cor_tokens[-1], r_toks[0])] += weight
 
+    if use_cache:
+        with _BOOK_PROFILE_LOCK:
+            if len(_BOOK_PROFILE_CACHE) >= _MAX_CACHED_BOOK_PROFILES and cache_key not in _BOOK_PROFILE_CACHE:
+                oldest_key = next(iter(_BOOK_PROFILE_CACHE))
+                _BOOK_PROFILE_CACHE.pop(oldest_key, None)
+            _BOOK_PROFILE_CACHE[cache_key] = (signature, profile)
+
     return profile
+
+
+def build_book_learning_context(
+    db: Session,
+    book: Book,
+    *,
+    lexicon_path: Path | None = None,
+    previous_context: BookLearningContext | None = None,
+) -> BookLearningContext | None:
+    """Build or refresh a reusable book-isolated learning context when the book's DB signature changes."""
+    signature = _book_learning_signature(db, book.id, book.language_code)
+    if (
+        previous_context is not None
+        and previous_context.book_id == book.id
+        and previous_context.language_code == book.language_code
+        and previous_context.signature == signature
+    ):
+        return previous_context
+
+    raw_entries = list(
+        db.scalars(
+            select(CorrectionMemory).where(
+                CorrectionMemory.language_code == book.language_code,
+                CorrectionMemory.book_id == book.id,
+                CorrectionMemory.scope == "book_only",
+                CorrectionMemory.status == "active",
+                CorrectionMemory.approved_count > CorrectionMemory.rejected_count,
+                CorrectionMemory.rejected_count == 0,
+            )
+        ).all()
+    )
+    if not raw_entries:
+        return None
+
+    active_entries = [
+        CachedCorrectionRule(
+            id=r.id,
+            language_code=r.language_code,
+            incorrect_text=r.incorrect_text,
+            normalized_incorrect=r.normalized_incorrect,
+            corrected_text=r.corrected_text,
+            left_context=r.left_context,
+            right_context=r.right_context,
+            correction_type=r.correction_type,
+            unit_type=r.unit_type,
+            scope=r.scope,
+            book_id=r.book_id,
+            status=r.status,
+            approved_count=int(r.approved_count),
+            rejected_count=int(r.rejected_count),
+        )
+        for r in raw_entries
+    ]
+    by_incorrect, _books_by_pair = build_suggestion_index(active_entries, book.id, include_global=False)
+    if not by_incorrect:
+        return None
+
+    book_profile = build_book_language_profile(
+        db,
+        book,
+        use_cache=True,
+        signature_override=signature,
+    )
+
+    lexicon = previous_context.lexicon if previous_context is not None else None
+    if lexicon is None:
+        try:
+            from src.services.lexicon_service import get_telugu_lexicon
+
+            lexicon = get_telugu_lexicon(lexicon_path)
+        except Exception:
+            lexicon = None
+
+    book_char_patterns = extract_recurring_char_patterns(
+        [(e.incorrect_text, e.corrected_text) for e in active_entries],
+        min_distinct_words=2,
+    )
+    return BookLearningContext(
+        book_id=book.id,
+        language_code=book.language_code,
+        signature=signature,
+        active_entries=active_entries,
+        by_incorrect=by_incorrect,
+        book_profile=book_profile,
+        book_char_patterns=book_char_patterns,
+        lexicon=lexicon,
+    )
 
 
 def book_has_learned_knowledge(db: Session, book_id: uuid.UUID) -> bool:
@@ -447,6 +650,7 @@ def derive_book_processing_state(
     book: Book,
     *,
     runs: list[OCRRun] | None = None,
+    approved_pages_count: int | None = None,
 ) -> str:
     """Derive the accurate live processing state for a book from persisted settings, OCR runs, and approvals."""
     book_runs = (
@@ -478,17 +682,24 @@ def derive_book_processing_state(
     start_p = book.calibration_start_page or 1
     end_p = book.calibration_end_page or book.page_count
     total_target_pages = max(1, end_p - start_p + 1)
-    approved_target = int(
-        db.scalar(
-            select(func.count(BookPage.id)).where(
-                BookPage.book_id == book.id,
-                BookPage.page_number >= start_p,
-                BookPage.page_number <= end_p,
-                BookPage.review_status == "approved",
+    if (
+        approved_pages_count is not None
+        and start_p == 1
+        and end_p == book.page_count
+    ):
+        approved_target = int(approved_pages_count)
+    else:
+        approved_target = int(
+            db.scalar(
+                select(func.count(BookPage.id)).where(
+                    BookPage.book_id == book.id,
+                    BookPage.page_number >= start_p,
+                    BookPage.page_number <= end_p,
+                    BookPage.review_status == "approved",
+                )
             )
+            or 0
         )
-        or 0
-    )
     if approved_target >= total_target_pages:
         return "completed"
 
@@ -693,17 +904,24 @@ def harvest_approved_book_corrections(
     book: Book,
     *,
     page_ids: list[uuid.UUID] | None = None,
+    skip_block_ids: set[uuid.UUID] | None = None,
 ) -> dict[str, int]:
     """Incrementally harvest human-validated word-level rules from approved pages in O(1) SQL queries.
 
     Guarantees:
+    - Serialized per book via PostgreSQL transaction advisory lock to prevent concurrent duplicate inserts.
     - Only pages with ``review_status == 'approved'`` are treated as authoritative reference pages.
     - Uses the true latest ``ReviewEdit`` across ALL actions: reverted, ignored, or unvalidated
       ``auto_applied`` blocks are never harvested (and previously harvested rules from a reverted
       block are superseded).
+    - Full-book harvests (``page_ids is None``) are strictly idempotent: repeated runs compute
+      distinct source blocks per rule key and use ``max(approved_count, len(source_blocks))`` so
+      ``approved_count`` never inflates on repeated calls while preserving manual UI approvals.
     - Always diffs immutable ``ocr_blocks.raw_text`` against the human-approved text and stores
       rules strictly with ``scope='book_only'`` and ``book_id=book.id`` without N+1 DB queries.
     """
+    _acquire_book_harvest_lock(db, book.id)
+
     page_stmt = select(BookPage).where(
         BookPage.book_id == book.id,
         BookPage.review_status == "approved",
@@ -735,14 +953,15 @@ def harvest_approved_book_corrections(
     ).all():
         latest_edit_by_block[edit.ocr_block_id] = edit
 
-    # Preload ALL book_only rules for this book once (eliminates N+1 SELECTs inside the loop).
+    # Preload ALL active + explicitly disabled/rejected book_only rules for this book once
+    # so harvesting never resurrects rules that a human explicitly disabled or rejected.
     existing_book_rules = list(
         db.scalars(
             select(CorrectionMemory).where(
                 CorrectionMemory.language_code == book.language_code,
                 CorrectionMemory.book_id == book.id,
                 CorrectionMemory.scope == "book_only",
-                CorrectionMemory.status == "active",
+                CorrectionMemory.status.in_(["active", "disabled", "rejected"]),
             )
         ).all()
     )
@@ -756,7 +975,8 @@ def harvest_approved_book_corrections(
     }
     existing_by_rule_key: dict[tuple[str, str, str | None, str | None], CorrectionMemory] = {}
     rules_by_source_block: dict[uuid.UUID, list[CorrectionMemory]] = defaultdict(list)
-    for r in existing_book_rules:
+    # Sort so active rows win over tombstones if both exist, while tombstones block re-insertion.
+    for r in sorted(existing_book_rules, key=lambda row: 0 if row.status == "active" else 1):
         r_key = (
             normalize_nfc(r.incorrect_text).strip(),
             normalize_nfc(r.corrected_text).strip(),
@@ -764,12 +984,19 @@ def harvest_approved_book_corrections(
             r.right_context,
         )
         existing_by_rule_key.setdefault(r_key, r)
-        if r.source_ocr_block_id is not None:
+        if r.status == "active" and r.source_ocr_block_id is not None:
             rules_by_source_block[r.source_ocr_block_id].append(r)
 
     created_count = 0
-    existing_count = len(existing_book_rules)
+    existing_count = sum(1 for r in existing_book_rules if r.status == "active")
     now = _utcnow()
+    skip_ids = skip_block_ids or set()
+    is_full_book_scan = page_ids is None
+
+    # Full-book scan aggregates distinct source blocks per rule_key so repeated calls are strictly idempotent.
+    full_scan_sources: dict[tuple[str, str, str | None, str | None], set[uuid.UUID]] = defaultdict(set)
+    full_scan_meta: dict[tuple[str, str, str | None, str | None], tuple[str, uuid.UUID, int | None]] = {}
+
     for blk in blocks:
         latest = latest_edit_by_block.get(blk.id)
         # Never harvest unedited, reverted, ignored, or unvalidated auto_applied blocks.
@@ -797,12 +1024,24 @@ def harvest_approved_book_corrections(
             norm_left = normalize_nfc(left_ctx).strip() if left_ctx and left_ctx.strip() else None
             norm_right = normalize_nfc(right_ctx).strip() if right_ctx and right_ctx.strip() else None
             current_block_pairs.add((norm_inc, cor_nfc))
-            if (blk.id, norm_inc, cor_nfc) in seen_from_block:
+            if blk.id in skip_ids:
                 continue
 
             rule_key = (inc_nfc, cor_nfc, norm_left, norm_right)
+            if is_full_book_scan:
+                full_scan_sources[rule_key].add(blk.id)
+                full_scan_meta.setdefault(rule_key, (norm_inc, blk.id, page_num_by_id.get(blk.book_page_id)))
+                continue
+
+            if (blk.id, norm_inc, cor_nfc) in seen_from_block:
+                continue
+
             existing_match = existing_by_rule_key.get(rule_key)
             if existing_match is not None:
+                if existing_match.status in ("disabled", "rejected"):
+                    # Respect explicit human governance: never resurrect disabled/rejected rules.
+                    seen_from_block.add((blk.id, norm_inc, cor_nfc))
+                    continue
                 existing_match.approved_count += 1
                 existing_match.status = "active"
                 existing_match.normalized_incorrect = norm_inc
@@ -840,6 +1079,46 @@ def harvest_approved_book_corrections(
             )
             if stale_key not in current_block_pairs and stale_rule.approved_count <= 1:
                 stale_rule.status = "superseded"
+
+    if is_full_book_scan and full_scan_sources:
+        for rule_key, src_blocks in full_scan_sources.items():
+            inc_nfc, cor_nfc, norm_left, norm_right = rule_key
+            norm_inc, first_blk_id, first_page_num = full_scan_meta[rule_key]
+            desired_count = len(src_blocks)
+            existing_match = existing_by_rule_key.get(rule_key)
+            if existing_match is not None:
+                if existing_match.status in ("disabled", "rejected"):
+                    # Respect explicit human governance: never resurrect disabled/rejected rules.
+                    continue
+                if existing_match.approved_count < desired_count:
+                    created_count += desired_count - existing_match.approved_count
+                    existing_match.approved_count = desired_count
+                    existing_match.status = "active"
+                    existing_match.normalized_incorrect = norm_inc
+                    existing_match.last_used_at = now
+                if existing_match.source_page_number is None and first_page_num is not None:
+                    existing_match.source_page_number = first_page_num
+            else:
+                new_entry = CorrectionMemory(
+                    language_code=book.language_code,
+                    incorrect_text=inc_nfc,
+                    normalized_incorrect=norm_inc,
+                    corrected_text=cor_nfc,
+                    left_context=norm_left,
+                    right_context=norm_right,
+                    unit_type=classify_unit_type(inc_nfc, cor_nfc, None),
+                    scope="book_only",
+                    book_id=book.id,
+                    source_ocr_block_id=first_blk_id,
+                    source_page_number=first_page_num,
+                    status="active",
+                    approved_count=desired_count,
+                    rejected_count=0,
+                    last_used_at=now,
+                )
+                db.add(new_entry)
+                existing_by_rule_key[rule_key] = new_entry
+                created_count += desired_count
 
     return {"created_rules": created_count, "existing_rules": existing_count}
 
@@ -1012,6 +1291,7 @@ def apply_learned_corrections_to_page_blocks(
     page: BookPage,
     blocks: list[OCRBlock],
     lexicon_path: Path | None = None,
+    learning_context: BookLearningContext | None = None,
 ) -> int:
     """Safely apply strictly book-isolated learned corrections & patterns to newly OCR'd page blocks.
 
@@ -1023,44 +1303,18 @@ def apply_learned_corrections_to_page_blocks(
     if not blocks:
         return 0
 
-    active_entries = list(
-        db.scalars(
-            select(CorrectionMemory).where(
-                CorrectionMemory.language_code == book.language_code,
-                CorrectionMemory.book_id == book.id,
-                CorrectionMemory.scope == "book_only",
-                CorrectionMemory.status == "active",
-                CorrectionMemory.approved_count > CorrectionMemory.rejected_count,
-                CorrectionMemory.rejected_count == 0,
-            )
-        ).all()
+    ctx = (
+        learning_context
+        if learning_context is not None
+        else build_book_learning_context(db, book, lexicon_path=lexicon_path)
     )
-    if not active_entries:
+    if ctx is None or not ctx.by_incorrect:
         return 0
 
-    by_incorrect, _books_by_pair = build_suggestion_index(active_entries, book.id, include_global=False)
-    if not by_incorrect:
-        return 0
-
-    book_profile = build_book_language_profile(db, book)
-
-    # Lazily load Telugu lexicon for valid-word protection and optional book char-pattern recovery.
-    lexicon = None
-    try:
-        from src.services.lexicon_service import get_telugu_lexicon
-
-        lexicon = get_telugu_lexicon(lexicon_path)
-    except Exception:
-        lexicon = None
-
-    book_char_patterns = extract_recurring_char_patterns(
-        [
-            (e.incorrect_text, e.corrected_text)
-            for e in active_entries
-            if e.book_id == book.id and e.approved_count > e.rejected_count and e.rejected_count == 0
-        ],
-        min_distinct_words=2,
-    )
+    by_incorrect = ctx.by_incorrect
+    book_profile = ctx.book_profile
+    lexicon = ctx.lexicon
+    book_char_patterns = ctx.book_char_patterns
 
     auto_applied_blocks = 0
     used_entry_ids: set[uuid.UUID] = set()
@@ -1267,9 +1521,12 @@ def apply_learned_corrections_to_page_blocks(
 
     if used_entry_ids:
         now = _utcnow()
-        for entry in active_entries:
-            if entry.id in used_entry_ids:
-                entry.last_used_at = now
+        # Preserve updated_at so mere rule usage does not invalidate cached learning signatures.
+        db.execute(
+            update(CorrectionMemory)
+            .where(CorrectionMemory.id.in_(list(used_entry_ids)))
+            .values(last_used_at=now, updated_at=CorrectionMemory.updated_at)
+        )
 
     return auto_applied_blocks
 
@@ -1280,15 +1537,16 @@ def reapply_calibration_rules_to_unreviewed_pages(
     book_id: uuid.UUID,
     lexicon_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Safely re-apply all current learned word/pattern rules to already-OCR'd unreviewed pages.
+    """Safely re-apply all current learned word/pattern rules to already-OCR'd unreviewed pages in O(1) SQL.
 
     Strict safety guarantees:
     - Never touches pages whose ``review_status == 'approved'``.
     - Never touches any block that already has a human edit (``corrected``, ``approved``, ``ignored``, ``reverted``).
     - Never overwrites ``ocr_blocks.raw_text``; updates are append-only ``ReviewEdit(action='auto_applied')``.
+    - Clears stale ``auto_applied`` text back to ``raw_text`` when previously applied rules are disabled/rejected/deleted.
     - Skips no-op re-applications when a block's latest ``auto_applied`` text already matches.
     """
-    from src.services.review_service import _resolve_primary_run_id_for_page
+    from src.services.review_service import list_book_ocr_runs
 
     book = db.get(Book, book_id)
     if book is None:
@@ -1296,6 +1554,10 @@ def reapply_calibration_rules_to_unreviewed_pages(
 
     # First harvest any newly saved calibration edits so rules are up to date.
     harvest_calibration_corrections(db, book)
+    db.flush()
+
+    # Precompute the book's learning context ONCE for the entire unreviewed scan (O(1) vs O(N_pages)).
+    learning_ctx = build_book_learning_context(db, book, lexicon_path=lexicon_path)
 
     # Scan all already-OCR'd unreviewed pages up to end_p (including pages before a later calibration batch).
     end_p = book.calibration_end_page or book.page_count
@@ -1318,92 +1580,154 @@ def reapply_calibration_rules_to_unreviewed_pages(
     pages_updated = 0
     blocks_updated = 0
 
-    for page in unreviewed_pages:
-        run_id = _resolve_primary_run_id_for_page(db, book.id, page.id)
-        if run_id is None:
-            continue
-        page_blocks = list(
-            db.scalars(
-                select(OCRBlock)
-                .where(OCRBlock.ocr_run_id == run_id, OCRBlock.book_page_id == page.id)
-                .order_by(OCRBlock.reading_order, OCRBlock.block_index)
-            ).all()
-        )
-        if not page_blocks:
-            continue
-        pages_scanned += 1
+    if unreviewed_pages:
+        runs_info = list_book_ocr_runs(db, book.id)
+        usable_runs = [r for r in runs_info if r["status"] in ("completed", "partial")]
+        if usable_runs:
+            usable_ids = [r["ocr_run_id"] for r in usable_runs]
+            unreviewed_page_ids = [p.id for p in unreviewed_pages]
 
-        block_ids = [b.id for b in page_blocks]
-        edits_by_block: dict[uuid.UUID, list[ReviewEdit]] = defaultdict(list)
-        for ed in db.scalars(
-            select(ReviewEdit)
-            .where(ReviewEdit.ocr_block_id.in_(block_ids))
-            .order_by(ReviewEdit.created_at.asc(), ReviewEdit.id.asc())
-        ).all():
-            edits_by_block[ed.ocr_block_id].append(ed)
+            # Batch-count blocks per (page_id, ocr_run_id) in ONE SQL query instead of N per-page queries.
+            counts_by_page_run: dict[uuid.UUID, dict[uuid.UUID, int]] = defaultdict(dict)
+            for pg_id, r_id, cnt in db.execute(
+                select(OCRBlock.book_page_id, OCRBlock.ocr_run_id, func.count(OCRBlock.id))
+                .where(
+                    OCRBlock.book_page_id.in_(unreviewed_page_ids),
+                    OCRBlock.ocr_run_id.in_(usable_ids),
+                )
+                .group_by(OCRBlock.book_page_id, OCRBlock.ocr_run_id)
+            ).all():
+                counts_by_page_run[pg_id][r_id] = int(cnt)
 
-        # Only consider blocks that have ZERO human edits (untouched or previously auto_applied only).
-        eligible_blocks: list[OCRBlock] = []
-        prior_auto_text: dict[uuid.UUID, str] = {}
-        for blk in page_blocks:
-            blk_edits = edits_by_block.get(blk.id, [])
-            has_human_action = any(
-                e.action in ("corrected", "approved", "ignored", "reverted") for e in blk_edits
-            )
-            if has_human_action:
-                continue
-            if blk_edits:
-                prior_auto_text[blk.id] = normalize_nfc(blk_edits[-1].edited_text).strip()
-            eligible_blocks.append(blk)
+            chosen_run_by_page: dict[uuid.UUID, uuid.UUID] = {}
+            for page in unreviewed_pages:
+                pg_counts = counts_by_page_run.get(page.id)
+                if not pg_counts:
+                    continue
+                best = max(
+                    usable_runs,
+                    key=lambda r: (
+                        pg_counts.get(r["ocr_run_id"], 0) > 0,
+                        (r.get("progress_current") or 0) > 0 or r["status"] == "completed",
+                        r["engine"] == "paddleocr",
+                        r["status"] == "completed",
+                        r.get("progress_current") or 0,
+                    ),
+                )
+                if pg_counts.get(best["ocr_run_id"], 0) > 0:
+                    chosen_run_by_page[page.id] = best["ocr_run_id"]
 
-        if not eligible_blocks:
-            continue
+            if chosen_run_by_page:
+                needed_run_ids = list(set(chosen_run_by_page.values()))
+                target_page_ids = list(chosen_run_by_page.keys())
 
-        # Run safe auto-application on eligible blocks; deduplicate identical prior auto_applied edits.
-        eligible_ids = {b.id for b in eligible_blocks}
-        applied_cnt = apply_learned_corrections_to_page_blocks(
-            db=db,
-            book=book,
-            page=page,
-            blocks=eligible_blocks,
-            lexicon_path=lexicon_path,
-        )
-        if applied_cnt > 0:
-            # Remove no-op auto_applied edits for this page where proposed text equals existing auto_applied text.
-            actually_changed = 0
-            new_edits = [
-                obj
-                for obj in list(db.new)
-                if isinstance(obj, ReviewEdit)
-                and obj.action == "auto_applied"
-                and obj.ocr_block_id in eligible_ids
-            ]
-            for new_ed in new_edits:
-                prev_auto = prior_auto_text.get(new_ed.ocr_block_id)
-                if prev_auto is not None and normalize_nfc(new_ed.edited_text).strip() == prev_auto:
-                    db.expunge(new_ed)
-                else:
-                    actually_changed += 1
-            if actually_changed > 0:
-                pages_updated += 1
-                blocks_updated += actually_changed
+                # Batch-load all candidate OCRBlocks across all unreviewed pages in ONE query.
+                blocks_by_page: dict[uuid.UUID, list[OCRBlock]] = defaultdict(list)
+                all_block_ids: list[uuid.UUID] = []
+                for blk in db.scalars(
+                    select(OCRBlock)
+                    .where(
+                        OCRBlock.book_page_id.in_(target_page_ids),
+                        OCRBlock.ocr_run_id.in_(needed_run_ids),
+                    )
+                    .order_by(OCRBlock.book_page_id, OCRBlock.reading_order, OCRBlock.block_index)
+                ).all():
+                    if chosen_run_by_page.get(blk.book_page_id) == blk.ocr_run_id:
+                        blocks_by_page[blk.book_page_id].append(blk)
+                        all_block_ids.append(blk.id)
+
+                # Batch-load all ReviewEdits for those blocks in ONE query.
+                edits_by_block: dict[uuid.UUID, list[ReviewEdit]] = defaultdict(list)
+                if all_block_ids:
+                    for ed in db.scalars(
+                        select(ReviewEdit)
+                        .where(ReviewEdit.ocr_block_id.in_(all_block_ids))
+                        .order_by(ReviewEdit.created_at.asc(), ReviewEdit.id.asc())
+                    ).all():
+                        edits_by_block[ed.ocr_block_id].append(ed)
+
+                for page in unreviewed_pages:
+                    page_blocks = blocks_by_page.get(page.id)
+                    if not page_blocks:
+                        continue
+                    pages_scanned += 1
+
+                    # Only consider blocks that have ZERO human edits (untouched or previously auto_applied only).
+                    eligible_blocks: list[OCRBlock] = []
+                    prior_auto_edit_by_block: dict[uuid.UUID, ReviewEdit] = {}
+                    for blk in page_blocks:
+                        blk_edits = edits_by_block.get(blk.id, [])
+                        has_human_action = any(
+                            e.action in ("corrected", "approved", "ignored", "reverted") for e in blk_edits
+                        )
+                        if has_human_action:
+                            continue
+                        if blk_edits:
+                            prior_auto_edit_by_block[blk.id] = blk_edits[-1]
+                        eligible_blocks.append(blk)
+
+                    if not eligible_blocks:
+                        continue
+
+                    eligible_ids = {b.id for b in eligible_blocks}
+                    if learning_ctx is not None:
+                        apply_learned_corrections_to_page_blocks(
+                            db=db,
+                            book=book,
+                            page=page,
+                            blocks=eligible_blocks,
+                            lexicon_path=lexicon_path,
+                            learning_context=learning_ctx,
+                        )
+
+                    new_edits = [
+                        obj
+                        for obj in list(db.new)
+                        if isinstance(obj, ReviewEdit)
+                        and obj.action == "auto_applied"
+                        and obj.ocr_block_id in eligible_ids
+                    ]
+                    new_edit_block_ids = {ed.ocr_block_id for ed in new_edits}
+                    actually_changed = 0
+
+                    for new_ed in new_edits:
+                        prev_ed = prior_auto_edit_by_block.get(new_ed.ocr_block_id)
+                        if prev_ed is not None and normalize_nfc(new_ed.edited_text).strip() == normalize_nfc(
+                            prev_ed.edited_text
+                        ).strip():
+                            db.expunge(new_ed)
+                        else:
+                            actually_changed += 1
+
+                    # Clear stale auto_applied edits back to raw_text when previously applied rules were disabled/rejected/deleted.
+                    for blk in eligible_blocks:
+                        if blk.id in new_edit_block_ids:
+                            continue
+                        prev_ed = prior_auto_edit_by_block.get(blk.id)
+                        if prev_ed is None:
+                            continue
+                        if normalize_nfc(prev_ed.edited_text).strip() != normalize_nfc(blk.raw_text).strip():
+                            db.add(
+                                ReviewEdit(
+                                    ocr_block_id=blk.id,
+                                    previous_text=prev_ed.edited_text,
+                                    edited_text=blk.raw_text,
+                                    action="auto_applied",
+                                    reviewer_id="system:calibration",
+                                    review_note="Cleared stale auto-applied rules after calibration update",
+                                    applied_rules=[],
+                                )
+                            )
+                            actually_changed += 1
+
+                    if actually_changed > 0:
+                        pages_updated += 1
+                        blocks_updated += actually_changed
 
     db.commit()
     bump_sentence_context_epoch()
 
-    active_rules_count = int(
-        db.scalar(
-            select(func.count(CorrectionMemory.id)).where(
-                CorrectionMemory.language_code == book.language_code,
-                CorrectionMemory.book_id == book.id,
-                CorrectionMemory.scope == "book_only",
-                CorrectionMemory.status == "active",
-                CorrectionMemory.approved_count > CorrectionMemory.rejected_count,
-                CorrectionMemory.rejected_count == 0,
-            )
-        )
-        or 0
-    )
+    active_rules_count = len(learning_ctx.active_entries) if learning_ctx is not None else 0
 
     log_event(
         LOGGER,

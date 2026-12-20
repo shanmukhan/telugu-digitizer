@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib.metadata
 import importlib.util
 import json
@@ -52,6 +53,51 @@ def _peak_rss_mb() -> float:
     raw = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     divisor = 1024.0 * 1024.0 if sys.platform == "darwin" else 1024.0
     return round(raw / divisor, 1)
+
+
+@functools.lru_cache(maxsize=512)
+def _cached_file_sha256_by_stat(path_str: str, mtime_ns: int, size: int) -> str:
+    """Cache derived PNG SHA-256 by (path, mtime_ns, size) to avoid re-reading 30 MB files on reuse."""
+    _ = (mtime_ns, size)
+    return sha256_file(Path(path_str))
+
+
+def _fast_file_sha256(path: Path) -> str:
+    st = path.stat()
+    return _cached_file_sha256_by_stat(str(path.resolve()), st.st_mtime_ns, st.st_size)
+
+
+def _estimate_skew_angle(gray: Any) -> float:
+    """Estimate mild page skew angle (degrees) from inner 90% margin text-line contours."""
+    import cv2
+    import numpy as np
+
+    h_img, w_img = gray.shape[:2]
+    margin_y = max(0, int(h_img * 0.05))
+    margin_x = max(0, int(w_img * 0.05))
+    roi = gray[margin_y : h_img - margin_y, margin_x : w_img - margin_x]
+    if roi.size == 0:
+        roi = gray
+    inv = cv2.bitwise_not(roi)
+    thresh = cv2.threshold(inv, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)[1]
+    dil_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 3))
+    dilated = cv2.dilate(thresh, dil_kernel, iterations=1)
+    contours, _ = cv2.findContours(dilated, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    angles: list[float] = []
+    for cnt in contours:
+        _x_c, _y_c, w_c, h_c = cv2.boundingRect(cnt)
+        if w_c < 40 or h_c < 8 or w_c > roi.shape[1] * 0.95 or h_c > roi.shape[0] * 0.30:
+            continue
+        rect_angle = float(cv2.minAreaRect(cnt)[-1])
+        if rect_angle < -45:
+            cand_angle = -(90 + rect_angle)
+        elif rect_angle > 45:
+            cand_angle = 90 - rect_angle
+        else:
+            cand_angle = -rect_angle
+        if abs(cand_angle) <= 12.0:
+            angles.append(cand_angle)
+    return float(np.median(angles)) if angles else 0.0
 
 
 def canonicalize_engine_name(raw_name: str) -> str:
@@ -146,6 +192,7 @@ def build_ocr_provider(
                 use_doc_unwarping=False,
                 use_textline_orientation=False,
                 timeout_sec=float(settings.ocr_page_timeout_sec),
+                warmup_timeout_sec=float(settings.ocr_worker_warmup_timeout_sec),
             )
         return PaddleOCRProvider(
             lang="te",
@@ -164,6 +211,7 @@ def build_ocr_provider(
                 psm=tesseract_psm,
                 tesseract_cmd=settings.tesseract_cmd,
                 timeout_sec=float(settings.ocr_page_timeout_sec),
+                omp_thread_limit=settings.tesseract_omp_threads,
             )
         except FileNotFoundError as exc:
             raise AppError(
@@ -242,7 +290,11 @@ def compute_run_idempotency_key(
 
 
 class OCRJobExecutor:
-    """Single-worker background executor for durable PostgreSQL-backed OCR runs."""
+    """Dual-lane (1 Paddle + 1 Tesseract) background executor for durable PostgreSQL-backed OCR runs.
+
+    Keeping max_workers=1 per engine preserves bounded RAM (~1 Paddle worker + 1 lightweight
+    Tesseract subprocess) while preventing fast Tesseract drafts from blocking hours behind PaddleOCR.
+    """
 
     def __init__(
         self,
@@ -255,10 +307,29 @@ class OCRJobExecutor:
         self.storage = storage
         self.settings = settings
         self._lock = threading.Lock()
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocr-worker")
+        self._paddle_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocr-paddle")
+        self._tesseract_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocr-tesseract")
+        # Keep alias for backwards compatibility with any diagnostics inspecting `_executor`.
+        self._executor = self._paddle_executor
         self._futures: dict[uuid.UUID, Future[Any]] = {}
         self._providers: dict[tuple[str, int], OCRProvider] = {}
         self._cancelled_runs: set[uuid.UUID] = set()
+
+    def _lane_for_engine(self, canonical_engine: str | None) -> ThreadPoolExecutor:
+        if canonical_engine == "tesseract_tel_best":
+            return self._tesseract_executor
+        return self._paddle_executor
+
+    def _resolve_engine_for_run(self, run_id: uuid.UUID) -> str | None:
+        try:
+            with self.session_factory() as db:
+                run = db.get(OCRRun, run_id)
+                if run is not None and isinstance(run.config, dict):
+                    eng = run.config.get("engine")
+                    return str(eng) if eng else None
+        except Exception:
+            return None
+        return None
 
     def get_provider(self, canonical_engine: str, *, tesseract_psm: int = 6) -> OCRProvider:
         """Return a cached OCRProvider instance so warm model weights persist across runs."""
@@ -277,7 +348,19 @@ class OCRJobExecutor:
                 self._providers[cache_key] = provider
             return provider
 
-    def submit_runs(self, run_ids: list[uuid.UUID]) -> None:
+    def submit_runs(
+        self,
+        run_ids: list[uuid.UUID],
+        *,
+        run_engines: dict[uuid.UUID, str] | None = None,
+    ) -> None:
+        resolved_engines: dict[uuid.UUID, str | None] = {}
+        for run_id in run_ids:
+            if run_engines is not None and run_id in run_engines:
+                resolved_engines[run_id] = run_engines[run_id]
+            else:
+                resolved_engines[run_id] = self._resolve_engine_for_run(run_id)
+
         with self._lock:
             # Prune older completed futures to prevent unbounded memory retention.
             if len(self._futures) > 64:
@@ -289,7 +372,8 @@ class OCRJobExecutor:
                 existing_fut = self._futures.get(run_id)
                 if existing_fut is not None and not existing_fut.done():
                     continue
-                fut = self._executor.submit(self.execute_run, run_id)
+                lane = self._lane_for_engine(resolved_engines.get(run_id))
+                fut = lane.submit(self.execute_run, run_id)
                 self._futures[run_id] = fut
 
     def cancel_run(self, run_id: uuid.UUID) -> None:
@@ -321,7 +405,8 @@ class OCRJobExecutor:
         with self._lock:
             providers = list(self._providers.values())
             self._providers.clear()
-        self._executor.shutdown(wait=wait)
+        self._paddle_executor.shutdown(wait=wait)
+        self._tesseract_executor.shutdown(wait=wait)
         for prov in providers:
             close_fn = getattr(prov, "close", None)
             if callable(close_fn):
@@ -347,7 +432,7 @@ class OCRJobExecutor:
             and self.storage.exists(page.image_storage_key)
         ):
             img_path = self.storage.resolve_key(page.image_storage_key)
-            img_sha = page.image_sha256 or sha256_file(img_path)
+            img_sha = page.image_sha256 or _fast_file_sha256(img_path)
             return img_path, page.image_storage_key, img_sha, page.width_px, page.height_px
 
         target_key = (
@@ -359,7 +444,7 @@ class OCRJobExecutor:
             img_path = self.storage.resolve_key(target_key)
             with Image.open(img_path) as im:
                 w, h = im.size
-            return img_path, target_key, sha256_file(img_path), w, h
+            return img_path, target_key, _fast_file_sha256(img_path), w, h
 
         max_pixels = getattr(self.settings, "max_render_pixels", DEFAULT_MAX_RENDER_PIXELS)
         if open_pdf_doc is not None:
@@ -410,10 +495,9 @@ class OCRJobExecutor:
             derived_path = self.storage.resolve_key(derived_key)
             with Image.open(derived_path) as im:
                 w, h = im.size
-            return derived_path, derived_key, sha256_file(derived_path), w, h
+            return derived_path, derived_key, _fast_file_sha256(derived_path), w, h
 
         import cv2
-        import numpy as np
 
         img_bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
         if img_bgr is None:
@@ -430,31 +514,7 @@ class OCRJobExecutor:
             # 4) Gentle unsharp mask to keep Telugu vattus and vowel ticks crisp.
             gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
             h_img, w_img = gray.shape[:2]
-            margin_y = max(0, int(h_img * 0.05))
-            margin_x = max(0, int(w_img * 0.05))
-            roi = gray[margin_y : h_img - margin_y, margin_x : w_img - margin_x]
-            if roi.size == 0:
-                roi = gray
-            inv = cv2.bitwise_not(roi)
-            thresh = cv2.threshold(inv, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)[1]
-            dil_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 3))
-            dilated = cv2.dilate(thresh, dil_kernel, iterations=1)
-            contours, _ = cv2.findContours(dilated, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            angles: list[float] = []
-            for cnt in contours:
-                x_c, y_c, w_c, h_c = cv2.boundingRect(cnt)
-                if w_c < 40 or h_c < 8 or w_c > roi.shape[1] * 0.95 or h_c > roi.shape[0] * 0.30:
-                    continue
-                rect_angle = float(cv2.minAreaRect(cnt)[-1])
-                if rect_angle < -45:
-                    cand_angle = -(90 + rect_angle)
-                elif rect_angle > 45:
-                    cand_angle = 90 - rect_angle
-                else:
-                    cand_angle = -rect_angle
-                if abs(cand_angle) <= 12.0:
-                    angles.append(cand_angle)
-            angle = float(np.median(angles)) if angles else 0.0
+            angle = _estimate_skew_angle(gray)
             work_gray = gray
             if 0.4 <= abs(angle) <= 12.0:
                 center = (w_img // 2, h_img // 2)
@@ -477,31 +537,7 @@ class OCRJobExecutor:
             # so dark scanner borders / spine shadows do not dominate minAreaRect.
             gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
             h_img, w_img = gray.shape[:2]
-            margin_y = max(0, int(h_img * 0.05))
-            margin_x = max(0, int(w_img * 0.05))
-            roi = gray[margin_y : h_img - margin_y, margin_x : w_img - margin_x]
-            if roi.size == 0:
-                roi = gray
-            inv = cv2.bitwise_not(roi)
-            thresh = cv2.threshold(inv, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)[1]
-            kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 3))
-            dilated = cv2.dilate(thresh, kernel, iterations=1)
-            contours, _ = cv2.findContours(dilated, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            angles: list[float] = []
-            for cnt in contours:
-                x_c, y_c, w_c, h_c = cv2.boundingRect(cnt)
-                if w_c < 40 or h_c < 8 or w_c > roi.shape[1] * 0.95 or h_c > roi.shape[0] * 0.30:
-                    continue
-                rect_angle = float(cv2.minAreaRect(cnt)[-1])
-                if rect_angle < -45:
-                    cand_angle = -(90 + rect_angle)
-                elif rect_angle > 45:
-                    cand_angle = 90 - rect_angle
-                else:
-                    cand_angle = -rect_angle
-                if abs(cand_angle) <= 12.0:
-                    angles.append(cand_angle)
-            angle = float(np.median(angles)) if angles else 0.0
+            angle = _estimate_skew_angle(gray)
             if 0.4 <= abs(angle) <= 12.0:
                 center = (w_img // 2, h_img // 2)
                 rot_mat = cv2.getRotationMatrix2D(center, angle, 1.0)
@@ -626,6 +662,8 @@ class OCRJobExecutor:
             was_cancelled = False
             engine_dir = "paddle" if canonical_engine == "paddle_ppocrv5_te" else "tesseract"
             open_pdf_doc: pymupdf.Document | None = None
+            cached_learning_ctx: Any = None
+            last_harvested_sig: tuple[Any, ...] | None = None
 
             # Preload all already-completed page IDs in one query (eliminates resume N+1 commits).
             completed_page_ids = set(
@@ -756,19 +794,33 @@ class OCRJobExecutor:
                         if should_apply_now and created_blocks:
                             db.flush()
                             from src.services.calibration_service import (
+                                _book_learning_signature,
                                 apply_learned_corrections_to_page_blocks,
+                                build_book_learning_context,
                                 harvest_approved_book_corrections,
                             )
 
-                            harvest_approved_book_corrections(db, book)
-                            db.flush()
-                            auto_applied_count = apply_learned_corrections_to_page_blocks(
-                                db=db,
-                                book=book,
-                                page=page,
-                                blocks=created_blocks,
+                            # Only re-harvest & rebuild learning context when approved pages or rules changed (O(1) per page).
+                            cur_sig = _book_learning_signature(db, book.id, book.language_code)
+                            if last_harvested_sig != cur_sig:
+                                harvest_approved_book_corrections(db, book)
+                                db.flush()
+                                last_harvested_sig = _book_learning_signature(db, book.id, book.language_code)
+                            cached_learning_ctx = build_book_learning_context(
+                                db,
+                                book,
                                 lexicon_path=self.settings.lexicon_path,
+                                previous_context=cached_learning_ctx,
                             )
+                            if cached_learning_ctx is not None:
+                                auto_applied_count = apply_learned_corrections_to_page_blocks(
+                                    db=db,
+                                    book=book,
+                                    page=page,
+                                    blocks=created_blocks,
+                                    lexicon_path=self.settings.lexicon_path,
+                                    learning_context=cached_learning_ctx,
+                                )
 
                         completed_pages += 1
                         if job is not None:
@@ -934,6 +986,7 @@ def create_or_reuse_ocr_runs(
             canonical_engines.append(canon)
 
     created_run_ids: list[uuid.UUID] = []
+    created_run_engines: dict[uuid.UUID, str] = {}
     all_run_ids: list[uuid.UUID] = []
     reused_all = True
     primary_job_id: uuid.UUID | None = None
@@ -989,6 +1042,7 @@ def create_or_reuse_ocr_runs(
                 db.commit()
                 all_run_ids.append(existing.id)
                 created_run_ids.append(existing.id)
+                created_run_engines[existing.id] = canon
                 continue
 
         reused_all = False
@@ -1032,9 +1086,10 @@ def create_or_reuse_ocr_runs(
         db.refresh(ocr_run)
         all_run_ids.append(ocr_run.id)
         created_run_ids.append(ocr_run.id)
+        created_run_engines[ocr_run.id] = canon
 
     if created_run_ids:
-        executor.submit_runs(created_run_ids)
+        executor.submit_runs(created_run_ids, run_engines=created_run_engines)
 
     first_run = db.get(OCRRun, all_run_ids[0])
     return {

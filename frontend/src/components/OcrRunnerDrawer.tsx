@@ -366,8 +366,8 @@ export function OcrRunnerDrawer({
                   >
                     <strong>✨ Re-apply Learned Rules to Unreviewed Pages</strong>
                     <span className="hint-text">
-                      Apply newly discovered word-level rules (
-                      {calibration?.learned_word_rules_count ?? 0} book rules + global memory) across
+                      Apply newly discovered book-isolated word &amp; pattern rules (
+                      {calibration?.learned_word_rules_count ?? 0} book rule(s)) across
                       already-OCR&apos;d unreviewed pages. Approved pages, manual edits, and raw OCR
                       are never overwritten.
                     </span>
@@ -386,7 +386,7 @@ export function OcrRunnerDrawer({
                 >
                   <strong>⚡ Quick Full-Book Draft</strong>
                   <span className="hint-text">
-                    Tesseract 5 Telugu (~0.4s/page CPU) across all {book.page_count} pages for fast
+                    Tesseract 5 Telugu (fast CPU draft · ~3–15s/page) across all {book.page_count} pages for quick
                     proofreading.
                   </span>
                 </button>
@@ -431,7 +431,7 @@ export function OcrRunnerDrawer({
                 <span className="hint-text">
                   {!paddleAvailable
                     ? `(${capabilities?.engines.paddle_ppocrv5_te?.reason ?? "Unavailable"})`
-                    : "(~90s/p CPU · high accuracy)"}
+                    : "(high accuracy · ~1–2.5 min/p on Pi CPU)"}
                 </span>
               </label>
             </div>
@@ -448,7 +448,7 @@ export function OcrRunnerDrawer({
                 <span className="hint-text">
                   {!tesseractAvailable
                     ? `(${capabilities?.engines.tesseract_tel_best?.reason ?? "Unavailable"})`
-                    : "(~0.4s/p CPU · fast draft)"}
+                    : "(fast draft · runs in parallel with Paddle)"}
                 </span>
               </label>
             </div>

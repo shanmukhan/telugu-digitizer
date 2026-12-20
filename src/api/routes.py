@@ -10,7 +10,7 @@ import os
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 from urllib.parse import quote
 
@@ -486,9 +486,28 @@ def delete_book(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """Match RFC 9110 If-None-Match tokens including weak proxy W/ prefixes."""
+    if not if_none_match:
+        return False
+    target = etag.strip()
+    if target.startswith("W/"):
+        target = target[2:].strip()
+    for raw_tag in if_none_match.split(","):
+        tag = raw_tag.strip()
+        if tag == "*":
+            return True
+        if tag.startswith("W/"):
+            tag = tag[2:].strip()
+        if tag == target:
+            return True
+    return False
+
+
 @router.get("/books/{book_id}/pdf")
 def get_book_pdf(
     book_id: uuid.UUID,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     storage: Annotated[LocalFilesystemStorage, Depends(get_storage)],
 ) -> Response:
@@ -499,7 +518,10 @@ def get_book_pdf(
         raise AppError("PDF_FILE_MISSING", "Source PDF file is missing from storage.", status_code=404)
     headers = {"Cache-Control": "private, max-age=3600"}
     if book.source_sha256:
-        headers["ETag"] = f'"{book.source_sha256}"'
+        etag = f'"{book.source_sha256}"'
+        headers["ETag"] = etag
+        if _etag_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
     return FileResponse(
         path=storage.resolve_key(book.source_storage_key),
         media_type="application/pdf",
@@ -609,8 +631,7 @@ def get_page_image(
     if page.image_sha256:
         etag = f'"{page.image_sha256}"'
         headers["ETag"] = etag
-        if_none_match = request.headers.get("if-none-match")
-        if if_none_match and etag in {t.strip() for t in if_none_match.split(",")}:
+        if _etag_matches(request.headers.get("if-none-match"), etag):
             return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
 
     return FileResponse(
@@ -959,7 +980,7 @@ def patch_page_review_status(
 def _serialize_correction_record(
     row,
     *,
-    targets_by_norm: dict[str, set[str]] | None = None,
+    targets_by_norm: Any = None,
     book_titles: dict[uuid.UUID, str] | None = None,
 ) -> CorrectionMemoryRecord:
     return CorrectionMemoryRecord(

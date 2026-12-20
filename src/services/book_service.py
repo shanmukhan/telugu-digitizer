@@ -373,7 +373,12 @@ def list_books_with_counts(db: Session) -> list[dict[str, Any]]:
             book,
             counts_by_book.get(book.id, {}),
             approved_pages_count=approved_by_book.get(book.id, 0),
-            effective_state=derive_book_processing_state(db, book, runs=runs_by_book.get(book.id, [])),
+            effective_state=derive_book_processing_state(
+                db,
+                book,
+                runs=runs_by_book.get(book.id, []),
+                approved_pages_count=approved_by_book.get(book.id, 0),
+            ),
         )
         for book in books
     ]
@@ -392,7 +397,11 @@ def get_book_with_counts(db: Session, book_id: uuid.UUID) -> dict[str, Any]:
         book,
         counts_by_book.get(book.id, {}),
         approved_pages_count=approved_by_book.get(book.id, 0),
-        effective_state=derive_book_processing_state(db, book),
+        effective_state=derive_book_processing_state(
+            db,
+            book,
+            approved_pages_count=approved_by_book.get(book.id, 0),
+        ),
     )
 
 

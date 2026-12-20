@@ -587,14 +587,32 @@ export function App() {
         // Ignore transient polling hiccups.
       } finally {
         if (!cancelled) {
-          timerId = window.setTimeout(() => void pollLoop(), 1500);
+          const pollDelayMs =
+            typeof document !== "undefined" && document.hidden ? 8000 : 1500;
+          timerId = window.setTimeout(() => void pollLoop(), pollDelayMs);
         }
       }
+    }
+
+    function handleVisibilityChange() {
+      if (cancelled || document.hidden) return;
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+        timerId = undefined;
+      }
+      void pollLoop();
+    }
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
     }
 
     void pollLoop();
     return () => {
       cancelled = true;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
       if (timerId !== undefined) {
         window.clearTimeout(timerId);
       }
@@ -965,7 +983,7 @@ export function App() {
       }
       handleStatusBanner(
         "info",
-        `Cancelled ${formatEngineLabel(cancelled.engine)} (${cancelled.progress_current}/${cancelled.progress_total} pages saved; ready to resume).`,
+        `Cancellation requested for ${formatEngineLabel(cancelled.engine)} (${cancelled.progress_current}/${cancelled.progress_total} pages saved; stops cleanly after any in-flight page finishes and is ready to resume).`,
       );
     } catch (err) {
       handleStatusBanner(
@@ -1012,6 +1030,8 @@ export function App() {
                   block_role: res.block_role ?? blk.block_role,
                   is_edited: res.current_text !== blk.raw_text,
                   latest_action: res.action,
+                  auto_applied_flag: false,
+                  auto_applied_rules: [],
                   edit_history: [
                     {
                       edit_id: res.edit_id,
@@ -1249,30 +1269,34 @@ export function App() {
         approveRemainingBlocks: options?.approveRemainingBlocks ?? true,
         markPageApproved: options?.markPageApproved ?? true,
       });
-      await Promise.all([
-        refreshBookDetail(selectedBookId),
-        refreshReview(selectedBookId, selectedPageNumber, selectedPrimaryRunId),
-      ]);
+      const nextPending = autoAdvancePage
+        ? (pages.find(
+            (p) => p.page_number > selectedPageNumber && p.review_status !== "approved",
+          ) ??
+          pages.find(
+            (p) => p.page_number !== selectedPageNumber && p.review_status !== "approved",
+          ))
+        : undefined;
+      if (nextPending) {
+        // Avoid discarding a redundant refreshReview() for the old page right before navigating away.
+        await refreshBookDetail(selectedBookId);
+      } else {
+        await Promise.all([
+          refreshBookDetail(selectedBookId),
+          refreshReview(selectedBookId, selectedPageNumber, selectedPrimaryRunId),
+        ]);
+      }
       setDirtyBlockCount(0);
       const memNote =
         res.correction_memory_created_count > 0
           ? `, +${res.correction_memory_created_count} memory rule(s)`
           : "";
       let nextMsg = "";
-      if (autoAdvancePage) {
-        const nextPending =
-          pages.find(
-            (p) => p.page_number > selectedPageNumber && p.review_status !== "approved",
-          ) ??
-          pages.find(
-            (p) => p.page_number !== selectedPageNumber && p.review_status !== "approved",
-          );
-        if (nextPending) {
-          setSelectedPageNumber(nextPending.page_number);
-          setSelectedBlockId(null);
-          setSyncRequest(null);
-          nextMsg = ` → Page ${nextPending.page_number}`;
-        }
+      if (nextPending) {
+        setSelectedPageNumber(nextPending.page_number);
+        setSelectedBlockId(null);
+        setSyncRequest(null);
+        nextMsg = ` → Page ${nextPending.page_number}`;
       }
       handleStatusBanner(
         "success",

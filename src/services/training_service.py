@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import uuid
@@ -12,14 +11,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from PIL import Image
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from src.api.errors import AppError
+from src.common.io import sha256_file
 from src.common.logging_utils import log_event
 from src.core.storage import LocalFilesystemStorage
 from src.db.models import Book, BookPage, DocumentTextBlock, DocumentTextVersion, OCRBlock, ReviewEdit, TrainingSample
 from src.evaluation.metrics import normalize_nfc
+from src.services.book_service import ensure_page_image_rendered
 from src.services.review_service import _maybe_record_training_sample
 
 LOGGER = logging.getLogger("telugu_digitizer.services.training")
@@ -95,43 +97,60 @@ def set_book_training_consent(
             ).all():
                 latest_human_edit[edit.ocr_block_id] = edit
 
-            before_existing = int(
-                db.scalar(
-                    select(func.count(TrainingSample.id)).where(
-                        TrainingSample.book_id == book.id,
-                        TrainingSample.allowed_for_training.is_(True),
-                    )
-                )
-                or 0
-            )
+            existing_samples_by_key = {
+                s.image_crop_storage_key: s
+                for s in db.scalars(
+                    select(TrainingSample).where(TrainingSample.book_id == book.id)
+                ).all()
+            }
+            before_existing = sum(1 for s in existing_samples_by_key.values() if s.allowed_for_training)
+
+            # Group candidate blocks by page so each 25-35 MP page PNG is decoded ONCE per page, not per block.
+            items_by_page: dict[uuid.UUID, list[tuple[OCRBlock, ReviewEdit]]] = defaultdict(list)
             for blk_id, edit in latest_human_edit.items():
                 if blk_id in ignored_block_ids:
                     continue
                 blk = block_by_id.get(blk_id)
-                if blk is None:
+                if blk is None or blk.book_page_id not in page_by_id:
                     continue
-                page = page_by_id.get(blk.book_page_id)
-                if page is None:
-                    continue
-                _maybe_record_training_sample(
-                    db=db,
-                    storage=storage,
-                    book=book,
-                    page=page,
-                    block=blk,
-                    verified_text=edit.edited_text,
-                    reviewer_id=edit.reviewer_id,
-                )
-            db.flush()
-            after_existing = int(
-                db.scalar(
-                    select(func.count(TrainingSample.id)).where(
-                        TrainingSample.book_id == book.id,
-                        TrainingSample.allowed_for_training.is_(True),
+                items_by_page[blk.book_page_id].append((blk, edit))
+
+            for pg_id, page_items in items_by_page.items():
+                page = page_by_id[pg_id]
+                page_im: Image.Image | None = None
+                try:
+                    img_path = ensure_page_image_rendered(db=None, storage=storage, book=book, page=page)
+                    page_im = Image.open(img_path)
+                    page_im.load()
+                except Exception as exc:
+                    log_event(
+                        LOGGER,
+                        logging.WARNING,
+                        "Skipped page image open during training consent harvest",
+                        book_id=str(book.id),
+                        page_number=page.page_number,
+                        error_type=type(exc).__name__,
+                        error_message=str(exc),
                     )
-                )
-                or 0
-            )
+                    continue
+                try:
+                    for blk, edit in page_items:
+                        _maybe_record_training_sample(
+                            db=db,
+                            storage=storage,
+                            book=book,
+                            page=page,
+                            block=blk,
+                            verified_text=edit.edited_text,
+                            reviewer_id=edit.reviewer_id,
+                            preloaded_image=page_im,
+                            existing_samples_by_key=existing_samples_by_key,
+                        )
+                finally:
+                    page_im.close()
+
+            db.flush()
+            after_existing = sum(1 for s in existing_samples_by_key.values() if s.allowed_for_training)
             harvested_count = max(0, after_existing - before_existing)
 
     db.commit()
@@ -418,7 +437,7 @@ def export_visual_training_dataset(
         }
         zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
 
-    archive_sha = hashlib.sha256(out_path.read_bytes()).hexdigest()
+    archive_sha = sha256_file(out_path)
     log_event(
         LOGGER,
         logging.INFO,

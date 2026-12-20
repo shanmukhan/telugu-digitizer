@@ -291,13 +291,21 @@ export function CorrectionMemoryPanel({
     }
   }
 
-  const activeTargetsByIncorrect = new Map<string, Set<string>>();
+  const activeGlobalTargets = new Map<string, Set<string>>();
+  const activeBookTargets = new Map<string, Set<string>>();
   for (const item of items) {
     if (item.status !== "active") continue;
     const key = item.normalized_incorrect || item.incorrect_text;
-    const set = activeTargetsByIncorrect.get(key) ?? new Set<string>();
-    set.add(item.corrected_text);
-    activeTargetsByIncorrect.set(key, set);
+    if (item.scope === "book_only" && item.book_id) {
+      const bKey = `${item.book_id}:${key}`;
+      const set = activeBookTargets.get(bKey) ?? new Set<string>();
+      set.add(item.corrected_text);
+      activeBookTargets.set(bKey, set);
+    } else {
+      const set = activeGlobalTargets.get(key) ?? new Set<string>();
+      set.add(item.corrected_text);
+      activeGlobalTargets.set(key, set);
+    }
   }
 
   return (
@@ -490,10 +498,17 @@ export function CorrectionMemoryPanel({
               <tbody>
                 {items.map((item) => {
                   const normKey = item.normalized_incorrect || item.incorrect_text;
-                  const isConflict =
-                    Boolean(item.has_conflict) ||
-                    (item.status === "active" &&
-                      (activeTargetsByIncorrect.get(normKey)?.size ?? 0) > 1);
+                  let localConflict = false;
+                  if (item.status === "active" && item.has_conflict === undefined) {
+                    const combined = new Set<string>(activeGlobalTargets.get(normKey) ?? []);
+                    if (item.scope === "book_only" && item.book_id) {
+                      for (const t of activeBookTargets.get(`${item.book_id}:${normKey}`) ?? []) {
+                        combined.add(t);
+                      }
+                    }
+                    localConflict = combined.size > 1;
+                  }
+                  const isConflict = Boolean(item.has_conflict) || localConflict;
                   const reliabilityPct = Math.round((item.reliability_score ?? 0.75) * 100);
                   const isLowConfidence = reliabilityPct < 65 || item.rejected_count > 0;
                   const hasContext = Boolean(item.left_context || item.right_context);

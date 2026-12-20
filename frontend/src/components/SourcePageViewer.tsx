@@ -72,6 +72,18 @@ export function SourcePageViewer({
 
   const imageLoading = loadedImageKey !== pageKey;
 
+  // Prefetch the next page image quietly once the current page finishes loading for snappier page turns.
+  useEffect(() => {
+    if (viewMode !== "overlay" || imageLoading || pageNumber >= pageCount) return;
+    if (typeof Image === "undefined") return;
+    const nextImg = new Image();
+    nextImg.decoding = "async";
+    nextImg.src = resolveAppUrl(`/api/v1/books/${bookId}/pages/${pageNumber + 1}/image`);
+    return () => {
+      nextImg.src = "";
+    };
+  }, [bookId, imageLoading, pageCount, pageNumber, viewMode]);
+
   useEffect(() => {
     return () => {
       if (cachedPdfDocRef.current) {

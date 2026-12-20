@@ -5,15 +5,17 @@ from __future__ import annotations
 import difflib
 import logging
 import re
+import threading
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Sequence
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from src.api.errors import AppError
-from src.common.cache_state import bump_sentence_context_epoch
+from src.common.cache_state import bump_sentence_context_epoch, current_sentence_context_epoch
 from src.common.logging_utils import log_event
 from src.db.models import Book, CorrectionMemory
 from src.evaluation.metrics import normalize_nfc
@@ -538,13 +540,14 @@ def search_corrections(
 
     raw_trimmed = incorrect_text.strip()
     norm_target = normalize_lookup_form(target_nfc)
-    lookup_forms = list({target_nfc, raw_trimmed, norm_target})
+    joiner_target = strip_telugu_joiners_for_lookup(norm_target) if norm_target else ""
+    lookup_forms = list({f for f in (target_nfc, raw_trimmed, norm_target, joiner_target) if f})
     stmt = select(CorrectionMemory).where(
         CorrectionMemory.language_code == language_code,
         CorrectionMemory.status == "active",
         or_(
             CorrectionMemory.incorrect_text.in_(lookup_forms),
-            CorrectionMemory.normalized_incorrect == norm_target,
+            CorrectionMemory.normalized_incorrect.in_(lookup_forms),
         ),
     )
     rows = list(db.scalars(stmt).all())
@@ -556,7 +559,12 @@ def search_corrections(
                 continue
         row_nfc = normalize_nfc(row.incorrect_text).strip()
         row_norm = row.normalized_incorrect or normalize_lookup_form(row_nfc)
-        if row_nfc == target_nfc or (norm_target and row_norm == norm_target):
+        row_joiner = strip_telugu_joiners_for_lookup(row_norm) if row_norm else ""
+        if (
+            row_nfc == target_nfc
+            or (norm_target and row_norm == norm_target)
+            or (joiner_target and row_joiner == joiner_target)
+        ):
             matched.append(row)
 
     if not matched:
@@ -606,14 +614,163 @@ def search_corrections(
     return [pair[1] for pair in scored]
 
 
+@dataclass(frozen=True)
+class CachedCorrectionRule:
+    """Session-detached immutable snapshot of an active CorrectionMemory rule for fast cached indexing."""
+
+    id: uuid.UUID
+    language_code: str
+    incorrect_text: str
+    normalized_incorrect: str | None
+    corrected_text: str
+    left_context: str | None
+    right_context: str | None
+    correction_type: str | None
+    unit_type: str | None
+    scope: str
+    book_id: uuid.UUID | None
+    status: str
+    approved_count: int
+    rejected_count: int
+
+
+_SUGGESTION_INDEX_LOCK = threading.Lock()
+_SUGGESTION_INDEX_CACHE: dict[
+    tuple[str, str, str, bool],
+    tuple[
+        tuple[Any, ...],
+        dict[str, list[Any]],
+        dict[tuple[str, str], set[uuid.UUID]],
+    ],
+] = {}
+_MAX_CACHED_SUGGESTION_INDICES = 32
+
+
+def _suggestion_index_signature(
+    *,
+    db: Session,
+    book_id: uuid.UUID,
+    language_code: str,
+    include_global: bool,
+) -> tuple[Any, ...]:
+    scope_filter = (
+        or_(
+            CorrectionMemory.scope == "global_suggestion",
+            CorrectionMemory.book_id == book_id,
+        )
+        if include_global
+        else and_(
+            CorrectionMemory.scope == "book_only",
+            CorrectionMemory.book_id == book_id,
+        )
+    )
+    cnt, max_upd, sum_app, sum_rej = db.execute(
+        select(
+            func.count(CorrectionMemory.id),
+            func.max(CorrectionMemory.updated_at),
+            func.coalesce(func.sum(CorrectionMemory.approved_count), 0),
+            func.coalesce(func.sum(CorrectionMemory.rejected_count), 0),
+        ).where(
+            CorrectionMemory.language_code == language_code,
+            CorrectionMemory.status == "active",
+            scope_filter,
+        )
+    ).one()
+    return (
+        current_sentence_context_epoch(),
+        int(cnt or 0),
+        max_upd.isoformat() if max_upd is not None else "",
+        int(sum_app or 0),
+        int(sum_rej or 0),
+    )
+
+
+def get_cached_suggestion_index(
+    *,
+    db: Session,
+    book_id: uuid.UUID,
+    language_code: str = "te",
+    include_global: bool = True,
+    use_cache: bool = True,
+) -> tuple[dict[str, list[Any]], dict[tuple[str, str], set[uuid.UUID]]]:
+    """Return a signature-cached per-book suggestion index backed by detached rule snapshots."""
+    bind = db.get_bind()
+    bind_key = str(getattr(bind, "url", "")) if bind is not None else ""
+    cache_key = (bind_key, str(book_id), language_code, bool(include_global))
+    signature = _suggestion_index_signature(
+        db=db,
+        book_id=book_id,
+        language_code=language_code,
+        include_global=include_global,
+    )
+    if use_cache:
+        with _SUGGESTION_INDEX_LOCK:
+            cached = _SUGGESTION_INDEX_CACHE.get(cache_key)
+            if cached is not None and cached[0] == signature:
+                return cached[1], cached[2]
+
+    scope_filter = (
+        or_(
+            CorrectionMemory.scope == "global_suggestion",
+            CorrectionMemory.book_id == book_id,
+        )
+        if include_global
+        else and_(
+            CorrectionMemory.scope == "book_only",
+            CorrectionMemory.book_id == book_id,
+        )
+    )
+    rows = db.scalars(
+        select(CorrectionMemory).where(
+            CorrectionMemory.language_code == language_code,
+            CorrectionMemory.status == "active",
+            scope_filter,
+        )
+    ).all()
+    snapshots = [
+        CachedCorrectionRule(
+            id=r.id,
+            language_code=r.language_code,
+            incorrect_text=r.incorrect_text,
+            normalized_incorrect=r.normalized_incorrect,
+            corrected_text=r.corrected_text,
+            left_context=r.left_context,
+            right_context=r.right_context,
+            correction_type=r.correction_type,
+            unit_type=r.unit_type,
+            scope=r.scope,
+            book_id=r.book_id,
+            status=r.status,
+            approved_count=int(r.approved_count),
+            rejected_count=int(r.rejected_count),
+        )
+        for r in rows
+    ]
+    by_incorrect, books_by_pair = build_suggestion_index(
+        snapshots,
+        book_id,
+        include_global=include_global,
+    )
+    if use_cache:
+        with _SUGGESTION_INDEX_LOCK:
+            if (
+                len(_SUGGESTION_INDEX_CACHE) >= _MAX_CACHED_SUGGESTION_INDICES
+                and cache_key not in _SUGGESTION_INDEX_CACHE
+            ):
+                oldest_key = next(iter(_SUGGESTION_INDEX_CACHE))
+                _SUGGESTION_INDEX_CACHE.pop(oldest_key, None)
+            _SUGGESTION_INDEX_CACHE[cache_key] = (signature, by_incorrect, books_by_pair)
+    return by_incorrect, books_by_pair
+
+
 def build_suggestion_index(
-    active_entries: list[CorrectionMemory],
+    active_entries: Sequence[Any],
     book_id: uuid.UUID,
     *,
     include_global: bool = True,
-) -> tuple[dict[str, list[CorrectionMemory]], dict[tuple[str, str], set[uuid.UUID]]]:
+) -> tuple[dict[str, list[Any]], dict[tuple[str, str], set[uuid.UUID]]]:
     """Pre-index active correction memory entries once per page review/OCR request."""
-    by_incorrect: dict[str, list[CorrectionMemory]] = {}
+    by_incorrect: dict[str, list[Any]] = {}
     books_by_pair: dict[tuple[str, str], set[uuid.UUID]] = {}
     seen_per_key: dict[str, set[uuid.UUID]] = {}
     for entry in active_entries:
@@ -1081,39 +1238,114 @@ def normalize_legacy_phrase_rules(
     }
 
 
+@dataclass(frozen=True)
+class ActiveConflictIndex:
+    """Scope-aware active conflict lookup preventing false conflicts between isolated books."""
+
+    global_targets: dict[str, set[str]]
+    book_targets: dict[tuple[uuid.UUID, str], set[str]]
+    filter_book_id: uuid.UUID | None = None
+
+    def targets_for_row(self, row: CorrectionMemory, norm_key: str) -> set[str]:
+        if row.status != "active" or not norm_key:
+            return set()
+        g_targets = self.global_targets.get(norm_key, set())
+        if row.scope == "book_only" and row.book_id is not None:
+            # Book-only rules conflict strictly with same-book rules or global suggestions, never other books.
+            return self.book_targets.get((row.book_id, norm_key), set()) | g_targets
+        if self.filter_book_id is not None:
+            return g_targets | self.book_targets.get((self.filter_book_id, norm_key), set())
+        return set(g_targets)
+
+    def conflicting_global_norms(self) -> set[str]:
+        if self.filter_book_id is not None:
+            return {
+                k
+                for k, v in self.global_targets.items()
+                if len(v | self.book_targets.get((self.filter_book_id, k), set())) > 1
+            }
+        return {k for k, v in self.global_targets.items() if len(v) > 1}
+
+    def conflicting_book_pairs(self) -> set[tuple[uuid.UUID, str]]:
+        return {
+            (bid, k)
+            for (bid, k), v in self.book_targets.items()
+            if (self.filter_book_id is None or bid == self.filter_book_id)
+            and len(v | self.global_targets.get(k, set())) > 1
+        }
+
+    def total_conflict_keys(self) -> int:
+        if self.filter_book_id is not None:
+            book_keys = {k for (bid, k) in self.book_targets if bid == self.filter_book_id}
+            all_keys = book_keys | set(self.global_targets.keys())
+            return sum(
+                1
+                for k in all_keys
+                if len(self.book_targets.get((self.filter_book_id, k), set()) | self.global_targets.get(k, set())) > 1
+            )
+        # Count distinct conflicting global terms plus distinct conflicting (book_id, term) pairs.
+        g_norms = self.conflicting_global_norms()
+        b_pairs = self.conflicting_book_pairs()
+        return len(g_norms) + len(b_pairs)
+
+
 def _compute_active_conflicts(
     db: Session,
     language_code: str = "te",
-) -> dict[str, set[str]]:
-    """Map normalized_incorrect -> set of distinct active corrected_text targets."""
-    rows = db.execute(
-        select(
-            CorrectionMemory.incorrect_text,
-            CorrectionMemory.normalized_incorrect,
-            CorrectionMemory.corrected_text,
-        ).where(
-            CorrectionMemory.language_code == language_code,
-            CorrectionMemory.status == "active",
+    *,
+    book_id: uuid.UUID | None = None,
+) -> ActiveConflictIndex:
+    """Compute scope-isolated active conflict targets (never cross-contaminating separate book_only rules)."""
+    stmt = select(
+        CorrectionMemory.incorrect_text,
+        CorrectionMemory.normalized_incorrect,
+        CorrectionMemory.corrected_text,
+        CorrectionMemory.scope,
+        CorrectionMemory.book_id,
+    ).where(
+        CorrectionMemory.language_code == language_code,
+        CorrectionMemory.status == "active",
+    )
+    if book_id is not None:
+        stmt = stmt.where(
+            or_(
+                CorrectionMemory.scope == "global_suggestion",
+                CorrectionMemory.book_id == book_id,
+            )
         )
-    ).all()
-    targets_by_norm: dict[str, set[str]] = {}
-    for inc, norm_inc, cor in rows:
+    rows = db.execute(stmt).all()
+    global_targets: dict[str, set[str]] = {}
+    book_targets: dict[tuple[uuid.UUID, str], set[str]] = {}
+    for inc, norm_inc, cor, scope_val, row_book_id in rows:
         key = norm_inc or normalize_lookup_form(inc)
         if not key:
             continue
-        targets_by_norm.setdefault(key, set()).add(normalize_nfc(cor).strip())
-    return targets_by_norm
+        cor_nfc = normalize_nfc(cor).strip()
+        if scope_val == "book_only" and row_book_id is not None:
+            book_targets.setdefault((row_book_id, key), set()).add(cor_nfc)
+        else:
+            global_targets.setdefault(key, set()).add(cor_nfc)
+    return ActiveConflictIndex(
+        global_targets=global_targets,
+        book_targets=book_targets,
+        filter_book_id=book_id,
+    )
 
 
 def serialize_correction_record_dict(
     row: CorrectionMemory,
     *,
-    targets_by_norm: dict[str, set[str]] | None = None,
+    targets_by_norm: dict[str, set[str]] | ActiveConflictIndex | None = None,
     book_titles: dict[uuid.UUID, str] | None = None,
 ) -> dict[str, Any]:
     """Serialize a CorrectionMemory ORM row with computed conflict, reliability, and book metadata."""
     norm_key = row.normalized_incorrect or normalize_lookup_form(row.incorrect_text)
-    distinct_targets = targets_by_norm.get(norm_key, set()) if targets_by_norm else set()
+    if isinstance(targets_by_norm, ActiveConflictIndex):
+        distinct_targets = targets_by_norm.targets_for_row(row, norm_key)
+    elif targets_by_norm:
+        distinct_targets = targets_by_norm.get(norm_key, set())
+    else:
+        distinct_targets = set()
     conflict_count = len(distinct_targets) if (row.status == "active" and len(distinct_targets) > 1) else 0
     has_conflict = conflict_count > 1
     return {
@@ -1187,9 +1419,11 @@ def list_corrections_enriched(
     limit: int = 200,
     offset: int = 0,
 ) -> tuple[list[CorrectionMemory], int, dict[str, Any]]:
-    """List correction memory records with total counts, conflict metadata, and book titles."""
-    targets_by_norm = _compute_active_conflicts(db, language_code=language_code)
-    conflicting_norms = {k for k, v in targets_by_norm.items() if len(v) > 1}
+    """List correction memory records with total counts, scope-isolated conflict metadata, and book titles."""
+    conflict_index = _compute_active_conflicts(db, language_code=language_code, book_id=book_id)
+    conflicting_global_norms = conflict_index.conflicting_global_norms()
+    conflicting_book_pairs = conflict_index.conflicting_book_pairs()
+    conflicts_count = conflict_index.total_conflict_keys()
 
     stmt = select(CorrectionMemory).where(CorrectionMemory.language_code == language_code)
     if book_id is not None:
@@ -1207,9 +1441,29 @@ def list_corrections_enriched(
             raise AppError("INVALID_UNIT_TYPE", f"Unsupported unit_type {unit_type!r}.", status_code=400)
         stmt = stmt.where(CorrectionMemory.unit_type == unit_type)
     if conflict_only:
-        if not conflicting_norms:
+        conflict_clauses = []
+        if conflicting_global_norms:
+            conflict_clauses.append(
+                and_(
+                    CorrectionMemory.scope == "global_suggestion",
+                    CorrectionMemory.normalized_incorrect.in_(list(conflicting_global_norms)),
+                )
+            )
+        if conflicting_book_pairs:
+            by_book: dict[uuid.UUID, list[str]] = {}
+            for bid, norm_k in conflicting_book_pairs:
+                by_book.setdefault(bid, []).append(norm_k)
+            for bid, norm_list in by_book.items():
+                conflict_clauses.append(
+                    and_(
+                        CorrectionMemory.scope == "book_only",
+                        CorrectionMemory.book_id == bid,
+                        CorrectionMemory.normalized_incorrect.in_(norm_list),
+                    )
+                )
+        if not conflict_clauses:
             return [], 0, {
-                "targets_by_norm": targets_by_norm,
+                "targets_by_norm": conflict_index,
                 "book_titles": {},
                 "global_count": 0,
                 "book_specific_count": 0,
@@ -1217,7 +1471,7 @@ def list_corrections_enriched(
             }
         stmt = stmt.where(
             CorrectionMemory.status == "active",
-            CorrectionMemory.normalized_incorrect.in_(list(conflicting_norms)),
+            or_(*conflict_clauses),
         )
     if query and query.strip():
         q_nfc = normalize_nfc(query).strip()
@@ -1264,9 +1518,9 @@ def list_corrections_enriched(
             book_titles[bid] = str(btitle)
 
     return rows, total_count, {
-        "targets_by_norm": targets_by_norm,
+        "targets_by_norm": conflict_index,
         "book_titles": book_titles,
         "global_count": scope_counts.get("global_suggestion", 0),
         "book_specific_count": scope_counts.get("book_only", 0),
-        "conflicts_count": len(conflicting_norms),
+        "conflicts_count": conflicts_count,
     }

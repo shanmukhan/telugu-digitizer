@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import sqlite3
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from src.api.errors import AppError
-from src.common.cache_state import bump_sentence_context_epoch
+from src.common.cache_state import bump_sentence_context_epoch, current_sentence_context_epoch
 from src.db.models import CustomDictionaryWord
 from src.evaluation.metrics import normalize_nfc
 from src.services.lexicon_service import (
@@ -76,13 +77,39 @@ def _custom_word_definitions(row: CustomDictionaryWord) -> list[dict[str, str]]:
     return defs
 
 
+_CUSTOM_CTX_LOCK = threading.Lock()
+_CUSTOM_CTX_CACHE: dict[tuple[str, str], tuple[tuple[Any, ...], SentenceContextModel]] = {}
+
+
 def _load_custom_context(db: Session, language_code: str = "te") -> SentenceContextModel:
+    bind = db.get_bind()
+    bind_key = str(getattr(bind, "url", "")) if bind is not None else ""
+    cache_key = (bind_key, language_code)
+    cnt, max_upd = db.execute(
+        select(
+            func.count(CustomDictionaryWord.id),
+            func.max(CustomDictionaryWord.updated_at),
+        ).where(CustomDictionaryWord.language_code == language_code)
+    ).one()
+    signature = (
+        current_sentence_context_epoch(),
+        int(cnt or 0),
+        max_upd.isoformat() if max_upd is not None else "",
+    )
+    with _CUSTOM_CTX_LOCK:
+        cached = _CUSTOM_CTX_CACHE.get(cache_key)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+
     ctx = SentenceContextModel()
     for w in db.scalars(
         select(CustomDictionaryWord.word).where(CustomDictionaryWord.language_code == language_code)
     ).all():
         if w:
             ctx.add_sentence(w, same_book=True, weight=5)
+
+    with _CUSTOM_CTX_LOCK:
+        _CUSTOM_CTX_CACHE[cache_key] = (signature, ctx)
     return ctx
 
 
@@ -91,6 +118,9 @@ def _suggest_alternatives(
     lexicon: TeluguLexicon,
     custom_ctx: SentenceContextModel | None = None,
     max_items: int = 8,
+    *,
+    precomputed_best: dict[str, Any] | None = None,
+    skip_best_lookup: bool = False,
 ) -> list[dict[str, Any]]:
     """Return ranked 'did you mean?' Telugu spelling suggestions for an unknown Telugu word."""
     clean = normalize_nfc(word).strip()
@@ -99,7 +129,11 @@ def _suggest_alternatives(
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
 
-    best = lexicon.suggest_word(clean, context=custom_ctx, min_confidence=0.68)
+    best = (
+        precomputed_best
+        if (precomputed_best is not None or skip_best_lookup)
+        else lexicon.suggest_word(clean, context=custom_ctx, min_confidence=0.68)
+    )
     if best is not None:
         seen.add(best["replacement"])
         out.append(
@@ -541,7 +575,14 @@ def check_telugu_text(
             context=custom_ctx,
             min_confidence=0.72,
         )
-        alts = _suggest_alternatives(core, lex, custom_ctx, max_items=5)
+        alts = _suggest_alternatives(
+            core,
+            lex,
+            custom_ctx,
+            max_items=5,
+            precomputed_best=best,
+            skip_best_lookup=True,
+        )
         issues.append(
             {
                 "token": core,

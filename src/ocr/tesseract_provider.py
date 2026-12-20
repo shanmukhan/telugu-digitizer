@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import functools
 import io
+import os
 import subprocess
 import tempfile
 import time
@@ -105,6 +106,7 @@ class TesseractOCRProvider(OCRProvider):
         psm: int = 6,
         tesseract_cmd: str | None = None,
         timeout_sec: float | None = 180.0,
+        omp_thread_limit: int | None = None,
     ) -> None:
         if lang != "tel":
             raise ValueError(f"Phase 1 requires Tesseract Telugu lang='tel', got {lang!r}.")
@@ -124,6 +126,7 @@ class TesseractOCRProvider(OCRProvider):
         self.psm = int(psm)
         self.tesseract_cmd = resolve_tesseract_command(tesseract_cmd)
         self.timeout_sec = float(timeout_sec) if timeout_sec is not None else None
+        self.omp_thread_limit = max(1, int(omp_thread_limit)) if omp_thread_limit is not None else None
         st = self.traineddata_path.stat()
         self.traineddata_sha256 = _cached_traineddata_sha256(
             str(self.traineddata_path.resolve()),
@@ -178,8 +181,13 @@ class TesseractOCRProvider(OCRProvider):
                 "tessedit_create_txt=1",
             ]
             t0 = time.perf_counter()
+            run_env: dict[str, str] | None = None
+            if self.omp_thread_limit is not None:
+                run_env = dict(os.environ)
+                run_env["OMP_THREAD_LIMIT"] = str(self.omp_thread_limit)
+                run_env["OMP_NUM_THREADS"] = str(self.omp_thread_limit)
             try:
-                proc = subprocess.run(cmd, capture_output=True, timeout=self.timeout_sec)
+                proc = subprocess.run(cmd, capture_output=True, timeout=self.timeout_sec, env=run_env)
             except subprocess.TimeoutExpired as exc:
                 raise TimeoutError(
                     f"Tesseract timed out after {self.timeout_sec}s on {img.name}"

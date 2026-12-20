@@ -130,6 +130,7 @@ class IsolatedPaddleOCRProvider(OCRProvider):
         cpu_threads: int | None = None,
         text_det_limit_side_len: int | None = None,
         timeout_sec: float = 180.0,
+        warmup_timeout_sec: float = 180.0,
     ) -> None:
         from src.ocr.paddle_provider import PaddleOCRProvider
 
@@ -146,11 +147,13 @@ class IsolatedPaddleOCRProvider(OCRProvider):
             text_det_limit_side_len=text_det_limit_side_len,
         )
         self.timeout_sec = max(5.0, float(timeout_sec))
+        self.warmup_timeout_sec = max(15.0, float(warmup_timeout_sec))
         self._repo_root = Path(__file__).resolve().parents[2]
         self._proc: subprocess.Popen[str] | None = None
         self._stdout_queue: queue.Queue[str | None] | None = None
         self._stderr_tail: list[str] = []
         self._io_lock = threading.Lock()
+        self._warmed_up = False
         self._cached_meta: dict[str, Any] = self._inproc_config.provider_metadata()
 
     def _spawn_locked(self) -> None:
@@ -222,6 +225,7 @@ class IsolatedPaddleOCRProvider(OCRProvider):
         proc = self._proc
         self._proc = None
         self._stdout_queue = None
+        self._warmed_up = False
         if proc is None:
             return
         try:
@@ -283,6 +287,18 @@ class IsolatedPaddleOCRProvider(OCRProvider):
         if not img.is_file():
             raise FileNotFoundError(f"OCR input image not found: {img}")
         with self._io_lock:
+            if self._proc is None or self._proc.poll() is not None:
+                self._warmed_up = False
+            if not self._warmed_up:
+                # Warm up model weights under a dedicated startup budget so cold-start never consumes page 1's timeout.
+                warm_resp = self._rpc_locked(
+                    {"cmd": "meta", "warmup": True},
+                    timeout_sec=max(self.timeout_sec, self.warmup_timeout_sec),
+                )
+                if isinstance(warm_resp.get("meta"), dict):
+                    self._cached_meta = warm_resp["meta"]
+                self._warmed_up = True
+
             resp = self._rpc_locked(
                 {"cmd": "recognize", "image_path": str(img.resolve())},
                 timeout_sec=self.timeout_sec,

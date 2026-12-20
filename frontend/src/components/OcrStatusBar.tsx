@@ -537,7 +537,7 @@ export function OcrProgressStrip({
                 <button
                   type="button"
                   className="btn-compact"
-                  title="Run fast Tesseract 5 Telugu draft (~0.4s/page) on remaining pages"
+                  title="Run fast Tesseract 5 Telugu draft (runs in parallel with Paddle) on remaining pages"
                   onClick={() =>
                     void onContinueRemaining(effectiveRemStart, effectiveRemEnd, true)
                   }

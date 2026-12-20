@@ -85,6 +85,7 @@ class BookPage(Base):
     __table_args__ = (
         CheckConstraint("page_number > 0", name="ck_book_pages_page_number_positive"),
         UniqueConstraint("book_id", "page_number", name="uq_book_pages_book_page"),
+        Index("ix_book_pages_book_review_status", "book_id", "review_status"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -223,7 +224,10 @@ class OCRBlock(Base):
 
 class ReviewEdit(Base):
     __tablename__ = "review_edits"
-    __table_args__ = (Index("ix_review_edits_block", "ocr_block_id", "created_at"),)
+    __table_args__ = (
+        Index("ix_review_edits_block", "ocr_block_id", "created_at"),
+        Index("ix_review_edits_action_block", "action", "ocr_block_id"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     ocr_block_id: Mapped[uuid.UUID] = mapped_column(
@@ -248,6 +252,7 @@ class CorrectionMemory(Base):
         Index("ix_correction_memory_incorrect", "language_code", "incorrect_text", "status"),
         Index("ix_correction_memory_norm_incorrect", "language_code", "normalized_incorrect", "status"),
         Index("ix_correction_memory_book_id", "book_id"),
+        Index("ix_correction_memory_book_scope_status", "book_id", "scope", "status"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -285,6 +290,10 @@ class CorrectionMemory(Base):
 
 class TrainingSample(Base):
     __tablename__ = "training_samples"
+    __table_args__ = (
+        Index("ix_training_samples_book_allowed", "book_id", "allowed_for_training"),
+        Index("ix_training_samples_book_crop_key", "book_id", "image_crop_storage_key"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     book_id: Mapped[uuid.UUID] = mapped_column(
@@ -350,6 +359,9 @@ class DocumentTextBlock(Base):
 
 class DocumentExport(Base):
     __tablename__ = "exports"
+    __table_args__ = (
+        Index("ix_exports_book_created", "book_id", "created_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     book_id: Mapped[uuid.UUID] = mapped_column(

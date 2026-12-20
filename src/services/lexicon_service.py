@@ -37,7 +37,11 @@ from src.db.models import (
     OCRBlock,
 )
 from src.evaluation.metrics import normalize_nfc
-from src.services.correction_service import build_suggestion_index, find_block_suggestions_from_index
+from src.services.correction_service import (
+    build_suggestion_index,
+    find_block_suggestions_from_index,
+    get_cached_suggestion_index,
+)
 from src.services.review_service import get_page_review_payload
 
 LOGGER = logging.getLogger("telugu_digitizer.services.lexicon")
@@ -994,21 +998,15 @@ def propose_page_autocorrections(
     if book is None:
         raise AppError("BOOK_NOT_FOUND", f"Book {book_id} not found.", status_code=404)
 
-    active_corrections: list[CorrectionMemory] = []
     if use_correction_memory:
-        active_corrections = list(
-            db.scalars(
-                select(CorrectionMemory).where(
-                    CorrectionMemory.language_code == book.language_code,
-                    CorrectionMemory.status == "active",
-                    or_(
-                        CorrectionMemory.scope == "global_suggestion",
-                        CorrectionMemory.book_id == book.id,
-                    ),
-                )
-            ).all()
+        by_incorrect, books_by_pair = get_cached_suggestion_index(
+            db=db,
+            book_id=book.id,
+            language_code=book.language_code,
+            include_global=True,
         )
-    by_incorrect, books_by_pair = build_suggestion_index(active_corrections, book.id)
+    else:
+        by_incorrect, books_by_pair = {}, {}
 
     lexicon = lexicon_override if lexicon_override is not None else get_telugu_lexicon(lexicon_path)
     context_model = (

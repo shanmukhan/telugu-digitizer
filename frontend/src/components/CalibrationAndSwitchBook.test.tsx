@@ -407,6 +407,84 @@ describe("Improved Correction Memory UI", () => {
       );
     });
   });
+
+  it("does not display false conflict warnings for isolated book_only rules across different books", async () => {
+    const isolatedRecords: CorrectionMemoryRecord[] = [
+      {
+        correction_id: "cm-book-a",
+        language_code: "te",
+        incorrect_text: "పస్తకం",
+        normalized_incorrect: "పస్తకం",
+        corrected_text: "పుస్తకం",
+        left_context: null,
+        right_context: null,
+        correction_type: "ocr_substitution",
+        unit_type: "word",
+        scope: "book_only",
+        book_id: "book-a",
+        source_book_title: "Book A",
+        source_ocr_block_id: "blk-a",
+        source_page_number: 1,
+        status: "active",
+        approved_count: 2,
+        rejected_count: 0,
+        reliability_score: 0.9,
+        has_conflict: false,
+        conflict_count: 0,
+        last_used_at: null,
+        created_at: "2026-12-20T09:00:00Z",
+        updated_at: "2026-12-20T09:00:00Z",
+      },
+      {
+        correction_id: "cm-book-b",
+        language_code: "te",
+        incorrect_text: "పస్తకం",
+        normalized_incorrect: "పస్తకం",
+        corrected_text: "గ్రంథం",
+        left_context: null,
+        right_context: null,
+        correction_type: "ocr_substitution",
+        unit_type: "word",
+        scope: "book_only",
+        book_id: "book-b",
+        source_book_title: "Book B",
+        source_ocr_block_id: "blk-b",
+        source_page_number: 1,
+        status: "active",
+        approved_count: 2,
+        rejected_count: 0,
+        reliability_score: 0.9,
+        has_conflict: false,
+        conflict_count: 0,
+        last_used_at: null,
+        created_at: "2026-12-20T09:05:00Z",
+        updated_at: "2026-12-20T09:05:00Z",
+      },
+    ];
+    vi.mocked(apiClient.listCorrectionsWithMeta).mockResolvedValue({
+      items: isolatedRecords,
+      total_count: 2,
+      global_count: 0,
+      book_specific_count: 2,
+      conflicts_count: 0,
+    });
+    vi.mocked(apiClient.getTrainingDatasetSummary).mockResolvedValue({
+      total_verified_samples: 0,
+      unique_crop_hashes: 0,
+      consented_books_count: 0,
+      selected_book_consent: false,
+      selected_book_samples: 0,
+      books: [],
+    });
+
+    render(<CorrectionMemoryPanel selectedBookId="book-a" onStatusBanner={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("పుస్తకం")).toBeInTheDocument();
+      expect(screen.getByText("గ్రంథం")).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/⚠ Conflict/i)).not.toBeInTheDocument();
+  });
 });
 
 describe("Book Switching UX & Confirmation Dialog", () => {

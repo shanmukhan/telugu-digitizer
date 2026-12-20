@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import os
+import platform
+import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+
+def _is_linux_arm64() -> bool:
+    return sys.platform.startswith("linux") and platform.machine().lower() in {"aarch64", "arm64"}
 
 
 def _parse_bool(raw: str | None, default: bool) -> bool:
@@ -66,6 +72,8 @@ class AppSettings:
     rate_limit_ocr_starts_per_10min: int = 30
     max_render_pixels: int = 25_000_000
     ocr_page_timeout_sec: int = 180
+    ocr_worker_warmup_timeout_sec: int = 180
+    tesseract_omp_threads: int = 2
     isolate_ocr_worker: bool = True
     prewarm_lexicon: bool = True
     low_conf_threshold_tesseract: float = 75.0
@@ -140,7 +148,21 @@ class AppSettings:
             rate_limit_uploads_per_10min=_parse_int(os.environ.get("RATE_LIMIT_UPLOADS_PER_10MIN"), 12),
             rate_limit_ocr_starts_per_10min=_parse_int(os.environ.get("RATE_LIMIT_OCR_STARTS_PER_10MIN"), 30),
             max_render_pixels=_parse_int(os.environ.get("MAX_RENDER_PIXELS"), 25_000_000, minimum=100_000),
-            ocr_page_timeout_sec=_parse_int(os.environ.get("OCR_PAGE_TIMEOUT_SEC"), 180, minimum=5),
+            ocr_page_timeout_sec=_parse_int(
+                os.environ.get("OCR_PAGE_TIMEOUT_SEC"),
+                420 if _is_linux_arm64() else 180,
+                minimum=5,
+            ),
+            ocr_worker_warmup_timeout_sec=_parse_int(
+                os.environ.get("OCR_WORKER_WARMUP_TIMEOUT_SEC"),
+                240 if _is_linux_arm64() else 180,
+                minimum=15,
+            ),
+            tesseract_omp_threads=_parse_int(
+                os.environ.get("TESSERACT_OMP_THREADS"),
+                2,
+                minimum=1,
+            ),
             isolate_ocr_worker=_parse_bool(os.environ.get("ISOLATE_PADDLE_WORKER" if "ISOLATE_PADDLE_WORKER" in os.environ else "ISOLATE_OCR_WORKER"), True),
             prewarm_lexicon=_parse_bool(os.environ.get("PREWARM_LEXICON"), True),
             low_conf_threshold_tesseract=float(os.environ.get("LOW_CONF_THRESHOLD_TESSERACT", "75.0")),
