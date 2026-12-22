@@ -27,8 +27,13 @@ import type {
   OCRRunStatus,
   PageAutocorrectResponse,
   PageBatchSaveResponse,
+  PageReprocessCompareResponse,
+  PageReprocessDecisionResponse,
+  PageReprocessStartResponse,
   PageReviewPayload,
   PageSummary,
+  ReferenceLibraryResponse,
+  ReferencePageDetailResponse,
   TrainingDatasetExportResult,
   TrainingDatasetSummary,
 } from "../types/api";
@@ -612,4 +617,120 @@ export async function createCustomDictionaryWord(payload: {
 
 export async function deleteCustomDictionaryWord(wordId: string): Promise<void> {
   await requestJson<void>(`/api/v1/dictionary/custom/${wordId}`, { method: "DELETE" });
+}
+
+export async function listBookReferences(
+  bookId: string,
+  params?: {
+    query?: string;
+    statusFilter?: "all" | "approved" | "corrected" | "has_rules" | "has_training";
+    correctionType?: string;
+    pageNumber?: number | null;
+    limit?: number;
+    offset?: number;
+  },
+): Promise<ReferenceLibraryResponse> {
+  const qs = new URLSearchParams();
+  if (params?.query && params.query.trim()) qs.set("q", params.query.trim());
+  if (params?.statusFilter && params.statusFilter !== "all") {
+    qs.set("status_filter", params.statusFilter);
+  }
+  if (params?.correctionType) qs.set("correction_type", params.correctionType);
+  if (params?.pageNumber && params.pageNumber >= 1) {
+    qs.set("page_number", String(params.pageNumber));
+  }
+  if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+  if (params?.offset !== undefined) qs.set("offset", String(params.offset));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return requestJson<ReferenceLibraryResponse>(`/api/v1/books/${bookId}/references${suffix}`);
+}
+
+export async function getBookReferencePage(
+  bookId: string,
+  pageNumber: number,
+): Promise<ReferencePageDetailResponse> {
+  return requestJson<ReferencePageDetailResponse>(
+    `/api/v1/books/${bookId}/references/${pageNumber}`,
+  );
+}
+
+export async function promoteReferenceCorrection(
+  bookId: string,
+  payload: {
+    incorrect_text: string;
+    corrected_text: string;
+    left_context?: string | null;
+    right_context?: string | null;
+    scope?: "book_only" | "global_suggestion";
+    correction_type?: string | null;
+    source_page_number?: number | null;
+    source_ocr_block_id?: string | null;
+  },
+): Promise<CorrectionMemoryRecord> {
+  return requestJson<CorrectionMemoryRecord>(`/api/v1/books/${bookId}/references/promote`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function startPageReprocess(
+  bookId: string,
+  pageNumber: number,
+  payload?: {
+    engine?: string | null;
+    renderDpi?: number;
+    preprocessingProfile?: "none" | "deskew" | "contrast_clahe" | "textured_bold";
+    tesseractPsm?: number;
+    applyBookRules?: boolean;
+    useBookVocabContext?: boolean;
+    applyCharPatterns?: boolean;
+  },
+): Promise<PageReprocessStartResponse> {
+  return requestJson<PageReprocessStartResponse>(
+    `/api/v1/books/${bookId}/pages/${pageNumber}/reprocess`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        engine: payload?.engine ?? null,
+        render_dpi: payload?.renderDpi ?? 300,
+        preprocessing_profile: payload?.preprocessingProfile ?? "none",
+        tesseract_psm: payload?.tesseractPsm ?? 6,
+        apply_book_rules: payload?.applyBookRules ?? true,
+        use_book_vocab_context: payload?.useBookVocabContext ?? true,
+        apply_char_patterns: payload?.applyCharPatterns ?? true,
+      }),
+    },
+  );
+}
+
+export async function comparePageReprocess(
+  bookId: string,
+  pageNumber: number,
+  candidateRunId: string,
+): Promise<PageReprocessCompareResponse> {
+  return requestJson<PageReprocessCompareResponse>(
+    `/api/v1/books/${bookId}/pages/${pageNumber}/reprocess/${candidateRunId}/compare`,
+  );
+}
+
+export async function decidePageReprocess(
+  bookId: string,
+  pageNumber: number,
+  candidateRunId: string,
+  decision: "accept" | "reject" | "restore_previous",
+  keepPageApproved = false,
+): Promise<PageReprocessDecisionResponse> {
+  return requestJson<PageReprocessDecisionResponse>(
+    `/api/v1/books/${bookId}/pages/${pageNumber}/reprocess/${candidateRunId}/decision`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        decision,
+        keep_page_approved: keepPageApproved,
+      }),
+    },
+  );
 }

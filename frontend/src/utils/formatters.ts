@@ -248,7 +248,12 @@ export function computeBookOcrCoverage(
   );
   const targetSpanCount = totalPages > 0 ? Math.max(1, effectiveEnd - effectiveStart + 1) : 0;
 
-  if (totalPages === 0 || totalScanned === 0) {
+  if (
+    totalPages === 0 ||
+    totalScanned === 0 ||
+    (typeof book.ocr_covered_pages_count === "number" &&
+      book.ocr_covered_pages_count >= totalPages)
+  ) {
     return {
       totalPages,
       totalScanned,
@@ -267,10 +272,19 @@ export function computeBookOcrCoverage(
   const intervals: Array<[number, number]> = [];
   for (const run of runs) {
     if (run.status !== "completed" && run.status !== "partial") continue;
+    const cfg = run.config ?? {};
+    // Never count hidden single-page reprocess candidates (pending/rejected/superseded) as book coverage.
+    const candStatus = cfg.candidate_status;
+    if (
+      candStatus === "pending_review" ||
+      candStatus === "rejected" ||
+      candStatus === "superseded"
+    ) {
+      continue;
+    }
     const progress = run.progress_current ?? 0;
     if (run.status === "partial" && progress <= 0) continue;
 
-    const cfg = run.config ?? {};
     const cfgStart = typeof cfg.start_page === "number" ? Math.max(1, Math.floor(cfg.start_page)) : null;
     const cfgEnd =
       typeof cfg.end_page === "number" ? Math.min(totalPages, Math.floor(cfg.end_page)) : null;
@@ -279,7 +293,12 @@ export function computeBookOcrCoverage(
       if (run.status === "completed") {
         intervals.push([cfgStart, cfgEnd]);
       } else {
-        const partialEnd = Math.min(cfgEnd, cfgStart + Math.max(0, progress - 1));
+        // Account for skipped born-digital front pages (e.g., Page 1 cover) when start_page === 1.
+        const digitalOffset =
+          cfgStart === 1 && !cfg.include_digital_text_pages
+            ? Math.max(0, book.digital_text_pages_count ?? 0)
+            : 0;
+        const partialEnd = Math.min(cfgEnd, cfgStart + Math.max(0, progress - 1) + digitalOffset);
         if (partialEnd >= cfgStart) {
           intervals.push([cfgStart, partialEnd]);
         }

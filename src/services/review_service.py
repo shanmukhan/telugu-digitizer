@@ -32,6 +32,7 @@ from src.db.models import (
 )
 from src.evaluation.metrics import normalize_nfc
 from src.services.book_service import ensure_page_image_rendered
+from src.services.ocr_service import is_hidden_candidate_run
 from src.services.correction_service import (
     build_suggestion_index,
     create_correction_memory_entry,
@@ -189,6 +190,29 @@ def list_book_ocr_runs(db: Session, book_id: uuid.UUID) -> list[dict[str, Any]]:
     return items
 
 
+def _page_primary_run_sort_key(
+    r: dict[str, Any],
+    block_count_by_run: dict[uuid.UUID, int],
+) -> tuple[bool, str, bool, bool, bool, bool, int]:
+    has_blocks = block_count_by_run.get(r["ocr_run_id"], 0) > 0
+    cfg = r.get("config") or {}
+    is_accepted_reprocess = (
+        has_blocks
+        and cfg.get("run_phase") == "page_reprocess"
+        and cfg.get("candidate_status") == "accepted"
+    )
+    accepted_at = str(cfg.get("accepted_at") or "") if is_accepted_reprocess else ""
+    return (
+        is_accepted_reprocess,
+        accepted_at,
+        has_blocks,
+        (r.get("progress_current") or 0) > 0 or r["status"] == "completed",
+        r["engine"] == "paddleocr",
+        r["status"] == "completed",
+        int(r.get("progress_current") or 0),
+    )
+
+
 def get_page_review_payload(
     *,
     db: Session,
@@ -217,7 +241,49 @@ def get_page_review_payload(
         )
 
     runs_info = list_book_ocr_runs(db, book_id)
-    usable_runs = [r for r in runs_info if r["status"] in ("completed", "partial")]
+    usable_runs = [
+        r
+        for r in runs_info
+        if r["status"] in ("completed", "partial") and not is_hidden_candidate_run(r.get("config"))
+    ]
+    visible_runs = [
+        r
+        for r in runs_info
+        if not is_hidden_candidate_run(r.get("config"))
+        and (
+            (r.get("config") or {}).get("run_phase") != "page_reprocess"
+            or int((r.get("config") or {}).get("start_page") or 0) == page_number
+        )
+    ]
+    page_reprocess_candidates: list[dict[str, Any]] = []
+    for r in runs_info:
+        rcfg = r.get("config") or {}
+        if (
+            rcfg.get("run_phase") == "page_reprocess"
+            and int(rcfg.get("start_page") or 0) == page_number
+            and rcfg.get("candidate_status") in ("pending_review", "accepted")
+        ):
+            prev_raw = rcfg.get("previous_primary_run_id")
+            prev_uuid = None
+            if prev_raw:
+                try:
+                    prev_uuid = uuid.UUID(str(prev_raw))
+                except (ValueError, TypeError):
+                    prev_uuid = None
+            page_reprocess_candidates.append(
+                {
+                    "candidate_run_id": r["ocr_run_id"],
+                    "engine": r["engine"],
+                    "model_id": r["model_id"],
+                    "run_status": r["status"],
+                    "candidate_status": str(rcfg.get("candidate_status") or "pending_review"),
+                    "previous_primary_run_id": prev_uuid,
+                    "created_at": r["created_at"],
+                    "completed_at": r["completed_at"],
+                    "error_summary": r.get("error_summary"),
+                }
+            )
+
     block_count_by_run: dict[uuid.UUID, int] = {}
     if usable_runs:
         usable_ids = [r["ocr_run_id"] for r in usable_runs]
@@ -238,17 +304,11 @@ def get_page_review_payload(
                 status_code=404,
             )
     elif usable_runs:
-        # Prefer runs that actually extracted blocks on this page (and have non-zero progress),
-        # preferring PaddleOCR PP-OCRv5 over Tesseract only when both are populated.
+        # Prefer accepted single-page reprocess runs for THIS page, then runs that extracted
+        # blocks on this page (preferring PaddleOCR PP-OCRv5 over Tesseract when both populated).
         primary_info = max(
             usable_runs,
-            key=lambda r: (
-                block_count_by_run.get(r["ocr_run_id"], 0) > 0,
-                (r.get("progress_current") or 0) > 0 or r["status"] == "completed",
-                r["engine"] == "paddleocr",
-                r["status"] == "completed",
-                r.get("progress_current") or 0,
-            ),
+            key=lambda r: _page_primary_run_sort_key(r, block_count_by_run),
         )
 
     comparator_info: dict[str, Any] | None = None
@@ -433,13 +493,14 @@ def get_page_review_payload(
         "render_dpi": page.render_dpi,
         "review_status": page.review_status,
         "digital_text_content": page.digital_text_content,
-        "available_runs": runs_info,
+        "available_runs": visible_runs,
         "primary_run_id": primary_info["ocr_run_id"] if primary_info else None,
         "primary_engine": primary_engine,
         "primary_model_id": primary_info["model_id"] if primary_info else None,
         "comparator_run_id": comparator_info["ocr_run_id"] if comparator_info else None,
         "comparator_engine": comparator_info["engine"] if comparator_info else None,
         "blocks": review_blocks,
+        "page_reprocess_candidates": page_reprocess_candidates,
     }
 
 
@@ -1081,7 +1142,11 @@ def _resolve_primary_run_id_for_page(
 ) -> uuid.UUID | None:
     """Resolve the best usable OCRRun ID for a page without loading full review suggestions."""
     runs_info = list_book_ocr_runs(db, book_id)
-    usable_runs = [r for r in runs_info if r["status"] in ("completed", "partial")]
+    usable_runs = [
+        r
+        for r in runs_info
+        if r["status"] in ("completed", "partial") and not is_hidden_candidate_run(r.get("config"))
+    ]
     if not usable_runs:
         return None
     usable_ids = [r["ocr_run_id"] for r in usable_runs]
@@ -1093,13 +1158,7 @@ def _resolve_primary_run_id_for_page(
     block_count_by_run = {row[0]: int(row[1]) for row in counts}
     best = max(
         usable_runs,
-        key=lambda r: (
-            block_count_by_run.get(r["ocr_run_id"], 0) > 0,
-            (r.get("progress_current") or 0) > 0 or r["status"] == "completed",
-            r["engine"] == "paddleocr",
-            r["status"] == "completed",
-            r.get("progress_current") or 0,
-        ),
+        key=lambda r: _page_primary_run_sort_key(r, block_count_by_run),
     )
     return best["ocr_run_id"]
 

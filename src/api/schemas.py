@@ -57,6 +57,8 @@ class BookSummaryResponse(BaseModel):
     author: str | None
     publisher: str | None
     publication_year: int | None
+    subject: str | None = None
+    description: str | None = None
     language_code: str
     orthography_profile: str
     original_filename: str
@@ -70,6 +72,8 @@ class BookSummaryResponse(BaseModel):
     calibration_end_page: int | None = None
     calibration_completed_at: datetime | None = None
     approved_pages_count: int = 0
+    flagged_pages_count: int = 0
+    ocr_covered_pages_count: int = 0
     created_at: datetime
     updated_at: datetime
     scanned_pages_count: int
@@ -380,6 +384,18 @@ class ReviewBlockResponse(BaseModel):
     edit_history: list[ReviewEditHistoryItem]
 
 
+class PageReprocessCandidateSummary(BaseModel):
+    candidate_run_id: UUID
+    engine: str | None = None
+    model_id: str | None = None
+    run_status: str
+    candidate_status: str
+    previous_primary_run_id: UUID | None = None
+    created_at: datetime
+    completed_at: datetime | None = None
+    error_summary: str | None = None
+
+
 class PageReviewResponse(BaseModel):
     book_id: UUID
     book_title: str
@@ -399,6 +415,7 @@ class PageReviewResponse(BaseModel):
     comparator_run_id: UUID | None
     comparator_engine: str | None
     blocks: list[ReviewBlockResponse]
+    page_reprocess_candidates: list[PageReprocessCandidateSummary] = Field(default_factory=list)
 
 
 class BlockEditRequest(BaseModel):
@@ -721,3 +738,171 @@ class CustomDictionaryWordRecord(BaseModel):
 
 class CustomDictionaryWordListResponse(BaseModel):
     items: list[CustomDictionaryWordRecord] = Field(default_factory=list)
+
+
+class ReferenceSnippetItem(BaseModel):
+    block_index: int
+    raw_text: str
+    corrected_text: str
+    source: str
+
+
+class ReferencePageSummaryItem(BaseModel):
+    page_id: UUID
+    page_number: int
+    page_kind: str
+    review_status: str
+    is_approved: bool
+    edited_blocks_count: int
+    approved_blocks_count: int
+    learned_rules_count: int
+    training_crops_count: int
+    has_training_samples: bool
+    correction_types: list[str] = Field(default_factory=list)
+    matched_snippets: list[ReferenceSnippetItem] = Field(default_factory=list)
+    last_edited_at: datetime | None = None
+
+
+class ReferenceLibraryResponse(BaseModel):
+    book_id: UUID
+    book_title: str
+    total_count: int
+    approved_pages_count: int
+    corrected_pages_count: int
+    pages_with_rules_count: int
+    pages_with_training_samples_count: int
+    items: list[ReferencePageSummaryItem] = Field(default_factory=list)
+
+
+class ReferenceBlockItem(BaseModel):
+    block_id: UUID
+    block_index: int
+    block_role: str = "paragraph"
+    raw_text: str
+    current_text: str
+    is_edited: bool
+    latest_action: str | None = None
+    confidence: float | None = None
+    auto_applied_flag: bool = False
+    auto_applied_rules: list[AutoAppliedRuleItem] = Field(default_factory=list)
+    has_training_sample: bool = False
+    edit_history: list[ReviewEditHistoryItem] = Field(default_factory=list)
+
+
+class ReferencePageDetailResponse(BaseModel):
+    book_id: UUID
+    book_title: str
+    page_id: UUID
+    page_number: int
+    page_count: int
+    page_kind: str
+    width_px: int | None = None
+    height_px: int | None = None
+    review_status: str
+    primary_run_id: UUID | None = None
+    primary_engine: str | None = None
+    primary_model_id: str | None = None
+    digital_text_content: str | None = None
+    edited_blocks_count: int = 0
+    training_crops_count: int = 0
+    has_training_samples: bool = False
+    blocks: list[ReferenceBlockItem] = Field(default_factory=list)
+    learned_rules: list[CorrectionMemoryRecord] = Field(default_factory=list)
+
+
+class PromoteReferenceCorrectionRequest(BaseModel):
+    incorrect_text: str = Field(..., min_length=1, max_length=500)
+    corrected_text: str = Field(..., min_length=1, max_length=500)
+    left_context: str | None = Field(default=None, max_length=500)
+    right_context: str | None = Field(default=None, max_length=500)
+    scope: str = Field(default="book_only", max_length=32)
+    correction_type: str | None = Field(default=None, max_length=32)
+    source_page_number: int | None = Field(default=None, ge=1)
+    source_ocr_block_id: UUID | None = None
+
+
+class PageReprocessRequest(BaseModel):
+    engine: str | None = None
+    render_dpi: int = Field(default=300, ge=72, le=600)
+    preprocessing_profile: str = Field(default="none")
+    tesseract_psm: int = Field(default=6, ge=0, le=13)
+    apply_book_rules: bool = True
+    use_book_vocab_context: bool = True
+    apply_char_patterns: bool = True
+
+
+class PageReprocessLearningContext(BaseModel):
+    approved_reference_pages_count: int = 0
+    active_book_rules_count: int = 0
+    book_vocab_size: int = 0
+    recurring_char_patterns_count: int = 0
+    apply_book_rules: bool = True
+    use_book_vocab_context: bool = True
+    apply_char_patterns: bool = True
+
+
+class PageReprocessStartResponse(BaseModel):
+    candidate_run_id: UUID
+    job_id: UUID
+    book_id: UUID
+    page_number: int
+    engine: str | None = None
+    model_id: str | None = None
+    status: str
+    candidate_status: str
+    previous_primary_run_id: UUID | None = None
+    learning_context: PageReprocessLearningContext
+
+
+class PageReprocessLineDiffItem(BaseModel):
+    line_number: int
+    previous_raw_text: str | None = None
+    previous_current_text: str | None = None
+    candidate_raw_text: str | None = None
+    candidate_text: str | None = None
+    changed: bool = False
+    applied_rules: list[AutoAppliedRuleItem] = Field(default_factory=list)
+
+
+class PageReprocessCompareResponse(BaseModel):
+    book_id: UUID
+    page_number: int
+    page_review_status: str
+    is_page_approved: bool
+    has_manual_edits: bool
+    candidate_run_id: UUID
+    candidate_status: str
+    run_status: str
+    error_summary: str | None = None
+    candidate_engine: str | None = None
+    candidate_model_id: str | None = None
+    previous_primary_run_id: UUID | None = None
+    previous_engine: str | None = None
+    previous_raw_text: str = ""
+    previous_current_text: str = ""
+    candidate_raw_text: str = ""
+    candidate_learned_text: str = ""
+    applied_rules_count: int = 0
+    applied_rules: list[AutoAppliedRuleItem] = Field(default_factory=list)
+    previous_line_count: int = 0
+    candidate_line_count: int = 0
+    changed_lines_count: int = 0
+    text_changed_vs_current: bool = False
+    text_changed_vs_previous_raw: bool = False
+    line_diffs: list[PageReprocessLineDiffItem] = Field(default_factory=list)
+    config: dict[str, Any] = Field(default_factory=dict)
+
+
+class PageReprocessDecisionRequest(BaseModel):
+    decision: str = Field(..., max_length=32)
+    keep_page_approved: bool = False
+
+
+class PageReprocessDecisionResponse(BaseModel):
+    book_id: UUID
+    page_number: int
+    candidate_run_id: UUID
+    decision: str
+    candidate_status: str
+    active_run_id: UUID | None = None
+    page_review_status: str

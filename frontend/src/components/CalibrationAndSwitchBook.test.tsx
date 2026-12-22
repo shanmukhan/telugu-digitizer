@@ -488,7 +488,7 @@ describe("Improved Correction Memory UI", () => {
 });
 
 describe("Book Switching UX & Confirmation Dialog", () => {
-  it("renders a visible Switch Book action in TopNavBar", () => {
+  it("renders a visible New Book action and Pause & Switch Book inside book menu in TopNavBar", () => {
     const onOpenSwitchBook = vi.fn();
     render(
       <TopNavBar
@@ -507,7 +507,9 @@ describe("Book Switching UX & Confirmation Dialog", () => {
       />,
     );
 
-    const switchBtn = screen.getByRole("button", { name: /Switch Book/i });
+    expect(screen.getByRole("button", { name: /New Book/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /ఆముక్తమాల్యద/i }));
+    const switchBtn = screen.getByRole("button", { name: /Pause & Switch Book/i });
     expect(switchBtn).toBeInTheDocument();
     fireEvent.click(switchBtn);
     expect(onOpenSwitchBook).toHaveBeenCalledTimes(1);

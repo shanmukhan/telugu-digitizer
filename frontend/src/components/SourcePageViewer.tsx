@@ -35,6 +35,7 @@ interface SourcePageViewerProps {
   onNavigatePage: (pageNumber: number) => void;
   onSyncToEditor?: () => void;
   onToggleAutoSync?: () => void;
+  onOpenReprocessPage?: () => void;
 }
 
 export function SourcePageViewer({
@@ -52,11 +53,13 @@ export function SourcePageViewer({
   onNavigatePage,
   onSyncToEditor,
   onToggleAutoSync,
+  onOpenReprocessPage,
 }: SourcePageViewerProps) {
   const [viewMode, setViewMode] = useState<"overlay" | "pdfjs">("overlay");
   const [fitMode, setFitMode] = useState(true);
   const [containerWidth, setContainerWidth] = useState(640);
   const [manualZoom, setManualZoom] = useState(1.0);
+  const [fullscreenOpen, setFullscreenOpen] = useState(false);
   const [pageJumpInput, setPageJumpInput] = useState(String(pageNumber));
   const [pdfStatus, setPdfStatus] = useState<string>("");
   const pageKey = `${bookId}:${pageNumber}`;
@@ -96,6 +99,15 @@ export function SourcePageViewer({
   useEffect(() => {
     setPageJumpInput(String(pageNumber));
   }, [bookId, pageNumber]);
+
+  useEffect(() => {
+    if (!fullscreenOpen) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") setFullscreenOpen(false);
+    }
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [fullscreenOpen]);
 
   useEffect(() => {
     const el = paneBodyRef.current;
@@ -359,32 +371,32 @@ export function SourcePageViewer({
         </div>
 
         {onSyncToEditor && (
-          <div className="toolbar-group" role="group" aria-label="Block sync controls">
-            <button
-              type="button"
-              className="btn-compact sync-trigger-btn"
-              disabled={!selectedBlockId}
-              title="Scroll proofreading editor to the selected box"
-              aria-label="Sync to selected block in editor"
-              onClick={onSyncToEditor}
-            >
-              ⌖ Sync
-            </button>
+          <div className="toolbar-group" role="group" aria-label="Scroll sync controls">
             {onToggleAutoSync && (
               <button
                 type="button"
                 className="btn-compact"
                 aria-pressed={autoSync}
-                title="Automatically scroll opposite pane when selecting a block"
+                title="Automatically scroll the scanned page and text editor to the matching line when selecting a block (does not save edits)"
                 onClick={onToggleAutoSync}
               >
-                Auto-Sync
+                ⌖ Sync Scroll
               </button>
             )}
           </div>
         )}
 
-        <div className="toolbar-group toolbar-end" role="group" aria-label="Zoom controls">
+        <div className="toolbar-group toolbar-end" role="group" aria-label="Zoom and page actions">
+          {onOpenReprocessPage && (
+            <button
+              type="button"
+              className="btn-compact"
+              title="Rerun OCR on this page only using book-specific learning without overwriting existing edits"
+              onClick={onOpenReprocessPage}
+            >
+              ↻ Reprocess OCR
+            </button>
+          )}
           <button
             type="button"
             className="btn-compact icon-only-btn"
@@ -410,6 +422,15 @@ export function SourcePageViewer({
             onClick={handleFitToPane}
           >
             Fit
+          </button>
+          <button
+            type="button"
+            className="btn-compact"
+            aria-label="View scan full screen"
+            title="Open full-screen scan viewer"
+            onClick={() => setFullscreenOpen(true)}
+          >
+            ⛶
           </button>
         </div>
       </div>
@@ -498,6 +519,58 @@ export function SourcePageViewer({
           </div>
         )}
       </div>
+
+      {fullscreenOpen && (
+        <div
+          className="scan-fullscreen-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Full-screen scan for page ${pageNumber}`}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setFullscreenOpen(false);
+          }}
+        >
+          <div className="scan-fullscreen-dialog">
+            <div className="pane-toolbar">
+              <strong>
+                Page {pageNumber} / {pageCount} — Full-Screen Scan
+              </strong>
+              <div className="toolbar-group toolbar-end">
+                <button
+                  type="button"
+                  className="btn-compact"
+                  disabled={pageNumber <= 1}
+                  onClick={() => onNavigatePage(pageNumber - 1)}
+                >
+                  ← Prev
+                </button>
+                <button
+                  type="button"
+                  className="btn-compact"
+                  disabled={pageNumber >= pageCount}
+                  onClick={() => onNavigatePage(pageNumber + 1)}
+                >
+                  Next →
+                </button>
+                <button
+                  type="button"
+                  className="primary btn-compact"
+                  onClick={() => setFullscreenOpen(false)}
+                >
+                  Close (Esc)
+                </button>
+              </div>
+            </div>
+            <div className="scan-fullscreen-body">
+              <img
+                src={resolveAppUrl(`/api/v1/books/${bookId}/pages/${pageNumber}/image`)}
+                alt={`Full-screen scanned page ${pageNumber}`}
+                style={{ maxWidth: "100%", height: "auto", background: "#fff" }}
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

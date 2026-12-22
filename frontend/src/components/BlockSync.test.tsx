@@ -111,17 +111,21 @@ describe("Bidirectional block sync controls", () => {
       />,
     );
 
-    const syncBtn = screen.getByRole("button", { name: "Sync to selected block on scan" });
+    // Open contextual More menu for Sync Scroll & Locate Selected Line on Scan
+    fireEvent.click(screen.getByRole("button", { name: "More proofreading tools" }));
+    const syncBtn = screen.getByRole("button", { name: /Locate Selected Line on Scan/i });
     expect(syncBtn).toBeDisabled();
 
-    fireEvent.click(screen.getByRole("button", { name: "Auto-Sync" }));
+    fireEvent.click(screen.getByRole("button", { name: /Sync Scroll \(Scan/i }));
     expect(onToggleAutoSync).toHaveBeenCalledTimes(1);
+    // Close More menu
+    fireEvent.click(screen.getByRole("button", { name: "More proofreading tools" }));
 
     fireEvent.click(screen.getByRole("button", { name: "Locate line 2 on scan" }));
     expect(onLocateBlockOnScan).toHaveBeenCalledWith("blk-2");
 
-    // Turn on Flagged Only (which hides blk-2), select blk-1, and click Sync -> Scan
-    fireEvent.click(screen.getByRole("button", { name: /Flagged Only/ }));
+    // Turn on Flagged (which hides blk-2), select blk-1, and click Locate Selected Line on Scan
+    fireEvent.click(screen.getByRole("button", { name: /Flagged \(1\)/ }));
     expect(screen.queryByText("రెండవ లైన్")).not.toBeInTheDocument();
 
     const scrollSpy = vi.fn().mockResolvedValue(undefined);
@@ -146,8 +150,10 @@ describe("Bidirectional block sync controls", () => {
       />,
     );
 
-    expect(screen.getByRole("button", { name: "Sync to selected block on scan" })).toBeEnabled();
-    fireEvent.click(screen.getByRole("button", { name: "Sync to selected block on scan" }));
+    fireEvent.click(screen.getByRole("button", { name: "More proofreading tools" }));
+    const enabledSyncBtn = screen.getByRole("button", { name: /Locate Selected Line on Scan/i });
+    expect(enabledSyncBtn).toBeEnabled();
+    fireEvent.click(enabledSyncBtn);
     expect(onSyncToScan).toHaveBeenCalledTimes(1);
 
     // Sync target automatically clears Flagged Only so blk-2 becomes visible and scrolls into view
@@ -182,7 +188,8 @@ describe("Bidirectional block sync controls", () => {
       />,
     );
 
-    expect(screen.getByRole("button", { name: "Sync to selected block in editor" })).toBeDisabled();
+    const syncScrollBtn = screen.getByRole("button", { name: /Sync Scroll/i });
+    expect(syncScrollBtn).toHaveAttribute("aria-pressed", "false");
 
     rerender(
       <SourcePageViewer
@@ -202,10 +209,10 @@ describe("Bidirectional block sync controls", () => {
       />,
     );
 
-    const syncEditorBtn = screen.getByRole("button", { name: "Sync to selected block in editor" });
-    expect(syncEditorBtn).toBeEnabled();
-    fireEvent.click(syncEditorBtn);
-    expect(onSyncToEditor).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: /Sync Scroll/i })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
 
     await waitFor(() => {
       expect(scrollToSpy).toHaveBeenCalledTimes(1);

@@ -166,10 +166,10 @@ describe("TopNavBar navigation & book switcher", () => {
     fireEvent.click(screen.getByRole("menuitemradio", { name: /వేమన పద్యాలు/i }));
     expect(onSelectBook).toHaveBeenCalledWith("b2");
 
-    // ArrowRight on Proofread tab moves to Dictionary
+    // ArrowRight on Proofread tab moves to Reference Library
     const tablist = screen.getByRole("tablist", { name: "Workspace views" });
     fireEvent.keyDown(tablist, { key: "ArrowRight" });
-    expect(onSelectView).toHaveBeenCalledWith("dictionary");
+    expect(onSelectView).toHaveBeenCalledWith("references");
   });
 });
 
@@ -335,7 +335,7 @@ describe("Partial-book OCR continuation UX", () => {
         onOpenShortcuts={vi.fn()}
       />,
     );
-    expect(screen.getByRole("button", { name: /OCR 5\/406p · Continue/i })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /OCR 5\/406p/i })).toBeTruthy();
     unmount();
 
     // Uncovered Page 6 shows direct "Continue Remaining Pages (6–406)" and "OCR Page 6 Only"

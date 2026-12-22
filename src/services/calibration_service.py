@@ -31,6 +31,7 @@ from src.db.models import (
     ReviewEdit,
 )
 from src.evaluation.metrics import normalize_nfc
+from src.services.ocr_service import is_hidden_candidate_run
 from src.services.correction_service import (
     CachedCorrectionRule,
     _context_score,
@@ -62,6 +63,8 @@ ALLOWED_PROCESSING_STATES = {
 
 _SPLIT_KEEP_WS_RE = re.compile(r"(\s+)")
 _TELUGU_WORD_RE = re.compile(r"^[\u0C00-\u0C63\u0C78-\u0C7F\u200C\u200D]+$")
+_PAREN_TELUGU_CONS_RE = re.compile(r"\(([\u0C15-\u0C39])")
+_MIDWORD_PAREN_TELUGU_CONS_RE = re.compile(r"(?<=[\u0C00-\u0C7F])\(([\u0C15-\u0C39])")
 
 
 @dataclass
@@ -260,12 +263,29 @@ def build_book_language_profile(
         profile.approved_page_numbers = {p.page_number for p in approved_pages}
         page_ids = [p.id for p in approved_pages]
 
-        blocks = list(
-            db.scalars(
-                select(OCRBlock)
-                .where(OCRBlock.book_page_id.in_(page_ids))
-                .order_by(OCRBlock.book_page_id, OCRBlock.reading_order, OCRBlock.block_index)
+        usable_run_ids = [
+            r.id
+            for r in db.scalars(
+                select(OCRRun).where(
+                    OCRRun.book_id == book.id,
+                    OCRRun.status.in_(["completed", "partial"]),
+                )
             ).all()
+            if not is_hidden_candidate_run(r.config)
+        ]
+        blocks = (
+            list(
+                db.scalars(
+                    select(OCRBlock)
+                    .where(
+                        OCRBlock.book_page_id.in_(page_ids),
+                        OCRBlock.ocr_run_id.in_(usable_run_ids),
+                    )
+                    .order_by(OCRBlock.book_page_id, OCRBlock.reading_order, OCRBlock.block_index)
+                ).all()
+            )
+            if usable_run_ids
+            else []
         )
         if blocks:
             block_ids = [b.id for b in blocks]
@@ -548,13 +568,29 @@ def extract_recurring_char_patterns(
     *,
     min_distinct_words: int = 2,
 ) -> list[dict[str, Any]]:
-    """Extract recurring compact Telugu character/diacritic confusion patterns across distinct calibrated words."""
+    """Extract recurring compact Telugu character/diacritic confusion patterns across distinct calibrated words.
+
+    Also detects the classic Telugu print OCR transposition where a left-side Ra-vattu ('్ర')
+    is misread as an ASCII open parenthesis before the consonant: '(C' -> 'C్ర' (e.g., '(పధమాశ్వాసము'
+    -> 'ప్రధమాశ్వాసము', 'మా(తం' -> 'మాత్రం').
+    """
     words_by_pattern: dict[tuple[str, str], set[tuple[str, str]]] = defaultdict(set)
+    paren_ra_vattu_examples: set[tuple[str, str]] = set()
+
     for raw_inc, raw_cor in word_pairs:
         inc = normalize_nfc(raw_inc).strip()
         cor = normalize_nfc(raw_cor).strip()
         if not inc or not cor or inc == cor or " " in inc or " " in cor:
             continue
+
+        # Detect Telugu '(C' -> 'C్ర' transposition (e.g., '(పతిలో -> ప్రతిలో', 'మా(తం -> మాత్రం').
+        if "(" in inc and "\u0C4D\u0C30" in cor and "(" not in cor and _PAREN_TELUGU_CONS_RE.search(inc):
+            transformed = _PAREN_TELUGU_CONS_RE.sub(lambda m: f"{m.group(1)}\u0C4D\u0C30", inc)
+            if transformed == cor or difflib.SequenceMatcher(None, transformed, cor).ratio() > difflib.SequenceMatcher(
+                None, inc, cor
+            ).ratio() + 0.08:
+                paren_ra_vattu_examples.add((inc, cor))
+
         matcher = difflib.SequenceMatcher(None, inc, cor)
         for tag, i1, i2, j1, j2 in matcher.get_opcodes():
             if tag != "replace":
@@ -565,6 +601,16 @@ def extract_recurring_char_patterns(
                 words_by_pattern[(src_seg, dst_seg)].add((inc, cor))
 
     patterns: list[dict[str, Any]] = []
+    if len(paren_ra_vattu_examples) >= min_distinct_words:
+        patterns.append(
+            {
+                "from_seq": "( + consonant",
+                "to_seq": "consonant + ్ర",
+                "pattern_kind": "paren_ra_vattu",
+                "occurrences": len(paren_ra_vattu_examples),
+                "examples": [f"{a} → {b}" for a, b in sorted(paren_ra_vattu_examples)[:4]],
+            }
+        )
     for (src_seg, dst_seg), examples in words_by_pattern.items():
         if len(examples) >= min_distinct_words:
             patterns.append(
@@ -587,6 +633,8 @@ def _infer_initial_calibration_from_runs(
         if r.status not in ("completed", "partial"):
             continue
         cfg = r.config or {}
+        if cfg.get("run_phase") == "page_reprocess" or is_hidden_candidate_run(cfg):
+            continue
         cfg_start = cfg.get("start_page")
         cfg_end = cfg.get("end_page")
         if (
@@ -613,17 +661,32 @@ def _first_uncovered_page_in_range(
     if range_start > range_end:
         return None, 0
 
-    ocred_pages = set(
-        db.scalars(
-            select(BookPage.page_number)
-            .join(OCRBlock, OCRBlock.book_page_id == BookPage.id)
-            .where(
-                BookPage.book_id == book_id,
-                BookPage.page_number >= range_start,
-                BookPage.page_number <= range_end,
+    usable_run_ids = [
+        r.id
+        for r in db.scalars(
+            select(OCRRun).where(
+                OCRRun.book_id == book_id,
+                OCRRun.status.in_(["completed", "partial"]),
             )
-            .distinct()
         ).all()
+        if not is_hidden_candidate_run(r.config)
+    ]
+    ocred_pages = (
+        set(
+            db.scalars(
+                select(BookPage.page_number)
+                .join(OCRBlock, OCRBlock.book_page_id == BookPage.id)
+                .where(
+                    BookPage.book_id == book_id,
+                    BookPage.page_number >= range_start,
+                    BookPage.page_number <= range_end,
+                    OCRBlock.ocr_run_id.in_(usable_run_ids),
+                )
+                .distinct()
+            ).all()
+        )
+        if usable_run_ids
+        else set()
     )
     if not ocred_pages:
         return range_start, range_end - range_start + 1
@@ -653,15 +716,19 @@ def derive_book_processing_state(
     approved_pages_count: int | None = None,
 ) -> str:
     """Derive the accurate live processing state for a book from persisted settings, OCR runs, and approvals."""
-    book_runs = (
-        runs
-        if runs is not None
-        else list(
-            db.scalars(
-                select(OCRRun).where(OCRRun.book_id == book.id).order_by(OCRRun.created_at.desc())
-            ).all()
+    book_runs = [
+        r
+        for r in (
+            runs
+            if runs is not None
+            else list(
+                db.scalars(
+                    select(OCRRun).where(OCRRun.book_id == book.id).order_by(OCRRun.created_at.desc())
+                ).all()
+            )
         )
-    )
+        if (r.config or {}).get("run_phase") != "page_reprocess" and not is_hidden_candidate_run(r.config)
+    ]
     active_runs = [r for r in book_runs if r.status in ("running", "queued")]
     if active_runs:
         for run in active_runs:
@@ -1292,6 +1359,9 @@ def apply_learned_corrections_to_page_blocks(
     blocks: list[OCRBlock],
     lexicon_path: Path | None = None,
     learning_context: BookLearningContext | None = None,
+    apply_book_rules: bool = True,
+    use_book_vocab_context: bool = True,
+    apply_char_patterns: bool = True,
 ) -> int:
     """Safely apply strictly book-isolated learned corrections & patterns to newly OCR'd page blocks.
 
@@ -1300,7 +1370,7 @@ def apply_learned_corrections_to_page_blocks(
     ``ReviewEdit(action='auto_applied')`` rows with structured ``applied_rules`` provenance so
     reviewers can inspect, approve, revert, or reject any auto-applied correction.
     """
-    if not blocks:
+    if not blocks or (not apply_book_rules and not apply_char_patterns):
         return 0
 
     ctx = (
@@ -1312,9 +1382,9 @@ def apply_learned_corrections_to_page_blocks(
         return 0
 
     by_incorrect = ctx.by_incorrect
-    book_profile = ctx.book_profile
+    book_profile = ctx.book_profile if use_book_vocab_context else None
     lexicon = ctx.lexicon
-    book_char_patterns = ctx.book_char_patterns
+    book_char_patterns = ctx.book_char_patterns if apply_char_patterns else []
 
     auto_applied_blocks = 0
     used_entry_ids: set[uuid.UUID] = set()
@@ -1334,7 +1404,7 @@ def apply_learned_corrections_to_page_blocks(
         consumed_word_indices: set[int] = set()
 
         # Pass 1: Book-specific word & phrase memory rules (longest n-gram first, up to 3 tokens).
-        idx = 0
+        idx = 0 if apply_book_rules else len(tokens)
         while idx < len(tokens):
             matched_len = 0
             for length in range(min(3, len(tokens) - idx), 0, -1):
@@ -1428,6 +1498,76 @@ def apply_learned_corrections_to_page_blocks(
         # Protects book_vocab & lexicon words; recovers book character/place names & classical vocab first.
         if book_char_patterns:
             has_lex = lexicon is not None and bool(getattr(lexicon, "words", None))
+            paren_ra_pat = next(
+                (p for p in book_char_patterns if p.get("pattern_kind") == "paren_ra_vattu"),
+                None,
+            )
+            regular_char_patterns = [
+                p for p in book_char_patterns if p.get("pattern_kind") != "paren_ra_vattu"
+            ]
+
+            # Pass 2a: Book-learned Telugu '(C' -> 'C్ర' (Ra-vattu misread as '(') pattern.
+            # Protects genuine balanced parenthesized clauses like '(విష్ణు చిత్తుడిలా)'.
+            if paren_ra_pat is not None and "(" in original_text:
+                line_midword_opens = len(_MIDWORD_PAREN_TELUGU_CONS_RE.findall(original_text))
+                unmatched_word_initial_opens = max(
+                    0,
+                    original_text.count("(") - line_midword_opens - original_text.count(")"),
+                )
+                for w_idx, part_idx in enumerate(word_slots):
+                    if w_idx in consumed_word_indices:
+                        continue
+                    tok_nfc = normalize_nfc(parts[part_idx])
+                    if "(" not in tok_nfc or not _PAREN_TELUGU_CONS_RE.search(tok_nfc):
+                        continue
+
+                    has_midword = bool(_MIDWORD_PAREN_TELUGU_CONS_RE.search(tok_nfc))
+                    # Strip non-paren outer punctuation while keeping '(' intact for transposition.
+                    t_start = 0
+                    t_end = len(tok_nfc)
+                    while t_start < t_end and tok_nfc[t_start] != "(" and tok_nfc[t_start] in ".,!?;:\"'[]{}—–-।॥“”‘’/\\|•*":
+                        t_start += 1
+                    while t_end > t_start and tok_nfc[t_end - 1] in ".,!?;:\"'()[]{}—–-।॥“”‘’/\\|•*":
+                        t_end -= 1
+                    t_lead = tok_nfc[:t_start]
+                    t_core = tok_nfc[t_start:t_end]
+                    t_trail = tok_nfc[t_end:]
+
+                    is_leading_paren = t_core.startswith("(") and len(t_core) >= 2 and "\u0C15" <= t_core[1] <= "\u0C39"
+                    if not has_midword:
+                        # Word-initial '(' must be unmatched on the line so balanced '(...)' is never altered.
+                        if not is_leading_paren or unmatched_word_initial_opens <= 0:
+                            continue
+
+                    cand_word = _PAREN_TELUGU_CONS_RE.sub(lambda m: f"{m.group(1)}\u0C4D\u0C30", t_core)
+                    if not cand_word or cand_word == t_core or not _TELUGU_WORD_RE.fullmatch(cand_word):
+                        continue
+
+                    book_match = book_profile.lookup_word(cand_word) if book_profile is not None else None
+                    is_lex_valid = bool(has_lex and lexicon.is_known_word(cand_word))
+                    if book_match is None and not is_lex_valid:
+                        continue
+
+                    resolved_word = book_match if book_match is not None else cand_word
+                    parts[part_idx] = f"{t_lead}{resolved_word}{t_trail}"
+                    consumed_word_indices.add(w_idx)
+                    if is_leading_paren and not has_midword:
+                        unmatched_word_initial_opens = max(0, unmatched_word_initial_opens - 1)
+                    applied_rules.append(
+                        {
+                            "correction_id": None,
+                            "original": t_core,
+                            "replacement": resolved_word,
+                            "scope": "book_only",
+                            "unit_type": "char_pattern",
+                            "context_match": "book_vocab_pattern" if book_match is not None else "book_pattern",
+                            "confidence": 0.95 if book_match is not None else 0.92,
+                            "reason": (
+                                f"Book Ra-vattu pattern ((C→C్ర, seen in {paren_ra_pat['occurrences']} words)"
+                            ),
+                        }
+                    )
+
             for w_idx, part_idx in enumerate(word_slots):
                 if w_idx in consumed_word_indices:
                     continue
@@ -1436,14 +1576,14 @@ def apply_learned_corrections_to_page_blocks(
                 if not core or len(core) < 4 or not _TELUGU_WORD_RE.fullmatch(core):
                     continue
                 # Preserve classical/author words already verified on this book's approved pages.
-                if book_profile.has_word(core):
+                if book_profile is not None and book_profile.has_word(core):
                     continue
                 if has_lex and lexicon.is_known_word(core):
                     continue
 
                 vocab_candidates: list[tuple[int, str, dict[str, Any]]] = []
                 lex_candidates: list[tuple[int, str, dict[str, Any]]] = []
-                for pat in book_char_patterns[:6]:
+                for pat in regular_char_patterns[:6]:
                     f_seq = pat["from_seq"]
                     t_seq = pat["to_seq"]
                     if f_seq not in core:
@@ -1455,8 +1595,8 @@ def apply_learned_corrections_to_page_blocks(
                             break
                         cand = core[:pos] + t_seq + core[pos + len(f_seq) :]
                         if cand != core:
-                            book_match = book_profile.lookup_word(cand)
-                            if book_match is not None:
+                            book_match = book_profile.lookup_word(cand) if book_profile is not None else None
+                            if book_match is not None and book_profile is not None:
                                 vocab_candidates.append((book_profile.book_vocab[book_match], book_match, pat))
                             elif has_lex and lexicon.has_exact(cand):
                                 weight = int(lexicon.words.get(cand, 0))
@@ -1582,7 +1722,11 @@ def reapply_calibration_rules_to_unreviewed_pages(
 
     if unreviewed_pages:
         runs_info = list_book_ocr_runs(db, book.id)
-        usable_runs = [r for r in runs_info if r["status"] in ("completed", "partial")]
+        usable_runs = [
+            r
+            for r in runs_info
+            if r["status"] in ("completed", "partial") and not is_hidden_candidate_run(r.get("config"))
+        ]
         if usable_runs:
             usable_ids = [r["ocr_run_id"] for r in usable_runs]
             unreviewed_page_ids = [p.id for p in unreviewed_pages]

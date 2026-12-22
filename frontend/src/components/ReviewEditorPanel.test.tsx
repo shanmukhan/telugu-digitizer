@@ -115,8 +115,11 @@ describe("ReviewEditorPanel", () => {
 
     const textarea = screen.getByLabelText("Edit Telugu text for line 1") as HTMLTextAreaElement;
     fireEvent.change(textarea, { target: { value: "తెలుగు పుస్తకం" } });
-    // Save to correction memory is checked by default when a manual edit is made.
-    const rememberCheckbox = screen.getByLabelText("Save to correction memory") as HTMLInputElement;
+    // Single-line manual edits default to "This occurrence only" so edits never silently become rules.
+    const rememberCheckbox = screen.getByLabelText(/This occurrence only/i) as HTMLInputElement;
+    expect(rememberCheckbox.checked).toBe(false);
+    // Explicitly opt in to Save to book memory.
+    fireEvent.click(rememberCheckbox);
     expect(rememberCheckbox.checked).toBe(true);
 
     const saveBtn = screen.getByRole("button", { name: "Save Correction" });
@@ -145,7 +148,7 @@ describe("ReviewEditorPanel", () => {
       expect(onSaveEdit).toHaveBeenCalledWith("blk-1", "తెలుగు పుస్తకం", "corrected", "Redo edit");
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Approve Page" }));
+    fireEvent.click(screen.getByRole("button", { name: "Approve & Next" }));
     await waitFor(() => {
       expect(onChangePageStatus).toHaveBeenCalledWith("approved");
     });
@@ -331,12 +334,14 @@ describe("ReviewEditorPanel", () => {
       />,
     );
 
-    const autoNextBtn = screen.getByRole("button", { name: "Auto-Next" });
+    // Open contextual More menu for Auto-Next toggle and Auto-Correct Page
+    fireEvent.click(screen.getByRole("button", { name: "More proofreading tools" }));
+    const autoNextBtn = screen.getByRole("button", { name: /Advance to Next Page on Approve/i });
     expect(autoNextBtn).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(autoNextBtn);
     expect(onToggleAutoAdvance).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(screen.getByRole("button", { name: "📚 Dictionary" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dictionary" }));
     expect(onLookupWord).toHaveBeenCalledWith("తెలుగు");
 
     fireEvent.click(screen.getByRole("button", { name: "✨ Auto-Correct Page" }));
@@ -352,13 +357,14 @@ describe("ReviewEditorPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "↩ Revert Auto-Correct" }));
     expect(textarea.value).toBe("తెలుగు పస్తకం");
 
-    // Re-run auto-correct and commit entire page in one click.
+    // Re-run auto-correct from More menu and commit entire page in one click.
+    fireEvent.click(screen.getByRole("button", { name: "More proofreading tools" }));
     fireEvent.click(screen.getByRole("button", { name: "✨ Auto-Correct Page" }));
     await waitFor(() => {
       expect(textarea.value).toBe("తెలుగు పుస్తకం");
     });
 
-    const batchApproveBtn = screen.getByRole("button", { name: "Save All (1) & Approve Page" });
+    const batchApproveBtn = screen.getByRole("button", { name: /Save \(1\) & Approve/i });
     fireEvent.click(batchApproveBtn);
     await waitFor(() => {
       expect(onBatchSaveAndApprovePage).toHaveBeenCalledWith([
@@ -366,7 +372,7 @@ describe("ReviewEditorPanel", () => {
           block_id: "blk-1",
           edited_text: "తెలుగు పుస్తకం",
           action: "corrected",
-          add_to_correction_memory: true,
+          add_to_correction_memory: false,
           memory_scope: "book_only",
         }),
       ]);

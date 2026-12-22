@@ -1,10 +1,11 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type {
   AutocorrectChangeItem,
   BatchBlockEditPayload,
   BlockRole,
   CorrectionSuggestionItem,
   PageAutocorrectResponse,
+  PageReprocessCandidateSummary,
   PageReviewPayload,
   ReviewBlock,
 } from "../types/api";
@@ -12,10 +13,10 @@ import {
   type BookOcrCoverage,
   formatCorrectionScope,
   formatEngineLabel,
-  formatReviewStatus,
 } from "../utils/formatters";
 import { scrollIntoViewAsync } from "../utils/scrollSync";
 import { diffComparatorWords, diffTeluguGraphemes } from "../utils/teluguDiff";
+import { HelpTip } from "./HelpTip";
 import { PinnedLineCrop } from "./PinnedLineCrop";
 
 interface UndoEntry {
@@ -74,6 +75,8 @@ interface ReviewBlockCardProps {
   onStepBlock: (blockId: string, delta: 1 | -1) => void;
   onLocateBlockOnScan?: (blockId: string) => void;
   onLookupWord?: (word: string) => void;
+  onAddWordToDictionary?: (word: string) => Promise<void>;
+  onLookupInReferenceLibrary?: (word: string) => void;
   onDraftChange: (blockId: string, value: string) => void;
   onRoleChange: (blockId: string, role: BlockRole) => void;
   onRememberChange: (blockId: string, checked: boolean) => void;
@@ -111,6 +114,8 @@ const ReviewBlockCard = memo(function ReviewBlockCard({
   onStepBlock,
   onLocateBlockOnScan,
   onLookupWord,
+  onAddWordToDictionary,
+  onLookupInReferenceLibrary,
   onDraftChange,
   onRoleChange,
   onRememberChange,
@@ -594,14 +599,14 @@ const ReviewBlockCard = memo(function ReviewBlockCard({
       />
 
       {isDirty && (
-        <div className="badge-row memory-inline-row">
+        <div className="memory-choice-group" role="group" aria-label="Correction memory preference">
           <label className="inline-check-label">
             <input
               type="checkbox"
               checked={remember}
               onChange={(e) => onRememberChange(block.block_id, e.target.checked)}
             />
-            Save to correction memory
+            {remember ? "Save to book memory" : "This occurrence only (check to save to book memory)"}
           </label>
           {remember && (
             <>
@@ -616,8 +621,8 @@ const ReviewBlockCard = memo(function ReviewBlockCard({
                   )
                 }
               >
+                <option value="book_only">This book only (recommended)</option>
                 <option value="global_suggestion">Global suggestion</option>
-                <option value="book_only">This book only</option>
               </select>
               <select
                 aria-label="Correction error type"
@@ -684,7 +689,43 @@ const ReviewBlockCard = memo(function ReviewBlockCard({
               }
             }}
           >
-            📚 Dictionary
+            Dictionary
+          </button>
+        )}
+        {onLookupInReferenceLibrary && (
+          <button
+            type="button"
+            className="btn-compact"
+            title="Search selected Telugu word across previously corrected pages of this book"
+            onClick={(e) => {
+              e.stopPropagation();
+              const textarea = document.getElementById(
+                `block-input-${block.block_id}`,
+              ) as HTMLTextAreaElement | null;
+              const targetWord = extractLookupWord(textarea, draftText);
+              onLookupInReferenceLibrary(targetWord);
+            }}
+          >
+            References
+          </button>
+        )}
+        {onAddWordToDictionary && (
+          <button
+            type="button"
+            className="btn-compact"
+            title="Add selected Telugu word to the global custom dictionary"
+            onClick={(e) => {
+              e.stopPropagation();
+              const textarea = document.getElementById(
+                `block-input-${block.block_id}`,
+              ) as HTMLTextAreaElement | null;
+              const targetWord = extractLookupWord(textarea, draftText);
+              if (targetWord) {
+                void onAddWordToDictionary(targetWord);
+              }
+            }}
+          >
+            + Global Word
           </button>
         )}
 
@@ -750,13 +791,22 @@ interface ReviewEditorPanelProps {
   autoSync?: boolean;
   autoAdvance?: boolean;
   keyboardOpen?: boolean;
+  focusMode?: boolean;
+  initialDrafts?: Record<string, string>;
+  onDraftsSnapshotChange?: (pageKey: string, drafts: Record<string, string>) => void;
   onSelectBlock: (blockId: string) => void;
   onLocateBlockOnScan?: (blockId: string) => void;
   onLookupWord?: (word: string) => void;
+  onAddWordToDictionary?: (word: string) => Promise<void>;
+  onOpenReferenceQuickLookup?: (query?: string) => void;
+  onOpenReprocessPage?: () => void;
+  onCompareReprocessCandidate?: (candidate: PageReprocessCandidateSummary) => void;
+  onRestorePreviousReprocess?: (candidate: PageReprocessCandidateSummary) => Promise<void>;
   onSyncToScan?: () => void;
   onToggleAutoSync?: () => void;
   onToggleAutoAdvance?: () => void;
   onToggleKeyboard?: () => void;
+  onToggleFocusMode?: () => void;
   onSelectPrimaryRun: (runId: string) => void;
   onQuickStartOcr?: () => Promise<void>;
   ocrCoverage?: BookOcrCoverage | null;
@@ -801,13 +851,22 @@ export function ReviewEditorPanel({
   autoSync = false,
   autoAdvance = true,
   keyboardOpen = false,
+  focusMode = false,
+  initialDrafts,
+  onDraftsSnapshotChange,
   onSelectBlock,
   onLocateBlockOnScan,
   onLookupWord,
+  onAddWordToDictionary,
+  onOpenReferenceQuickLookup,
+  onOpenReprocessPage,
+  onCompareReprocessCandidate,
+  onRestorePreviousReprocess,
   onSyncToScan,
   onToggleAutoSync,
   onToggleAutoAdvance,
   onToggleKeyboard,
+  onToggleFocusMode,
   onSelectPrimaryRun,
   onQuickStartOcr,
   ocrCoverage = null,
@@ -846,11 +905,33 @@ export function ReviewEditorPanel({
   const [manualLineText, setManualLineText] = useState("");
   const [manualLineRole, setManualLineRole] = useState<BlockRole>("paragraph");
   const [digitalDraft, setDigitalDraft] = useState<string>(review.digital_text_content ?? "");
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [busySaveDrafts, setBusySaveDrafts] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+  const moreMenuId = useId();
   const paneBodyRef = useRef<HTMLDivElement>(null);
   const syncSeqRef = useRef(0);
   const lastHandledSyncSeqRef = useRef<number | null>(null);
   const pageContextKeyRef = useRef<string>("");
   const serverTextsRef = useRef<Record<string, string>>({});
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    function onDocPointerDown(e: MouseEvent) {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    }
+    function onDocKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") setMoreMenuOpen(false);
+    }
+    document.addEventListener("mousedown", onDocPointerDown);
+    document.addEventListener("keydown", onDocKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onDocPointerDown);
+      document.removeEventListener("keydown", onDocKeyDown);
+    };
+  }, [moreMenuOpen]);
 
   useEffect(() => {
     const contextKey = `${review.book_id}:${review.page_number}:${review.primary_run_id ?? ""}`;
@@ -869,6 +950,7 @@ export function ReviewEditorPanel({
       for (const blk of review.blocks) {
         const existingDraft = prevDrafts[blk.block_id];
         const prevServerText = prevServerTexts[blk.block_id];
+        const cachedExternalDraft = !isSamePageContext ? initialDrafts?.[blk.block_id] : undefined;
         if (
           isSamePageContext &&
           existingDraft !== undefined &&
@@ -877,6 +959,11 @@ export function ReviewEditorPanel({
           prevServerText === blk.current_text
         ) {
           nextDrafts[blk.block_id] = existingDraft;
+        } else if (
+          cachedExternalDraft !== undefined &&
+          cachedExternalDraft !== blk.current_text
+        ) {
+          nextDrafts[blk.block_id] = cachedExternalDraft;
         } else {
           nextDrafts[blk.block_id] = blk.current_text;
         }
@@ -891,11 +978,25 @@ export function ReviewEditorPanel({
       return nextRoles;
     });
     setDigitalDraft(review.digital_text_content ?? "");
-  }, [review.book_id, review.page_number, review.primary_run_id, review.blocks, review.digital_text_content]);
+  }, [
+    review.book_id,
+    review.page_number,
+    review.primary_run_id,
+    review.blocks,
+    review.digital_text_content,
+    initialDrafts,
+  ]);
 
-  const handleDraftChange = useCallback((blockId: string, value: string) => {
-    setDrafts((prev) => ({ ...prev, [blockId]: value }));
-  }, []);
+  const handleDraftChange = useCallback(
+    (blockId: string, value: string) => {
+      setDrafts((prev) => {
+        const next = { ...prev, [blockId]: value };
+        onDraftsSnapshotChange?.(`${review.book_id}:${review.page_number}`, next);
+        return next;
+      });
+    },
+    [onDraftsSnapshotChange, review.book_id, review.page_number],
+  );
 
   const handleRoleChange = useCallback((blockId: string, role: BlockRole) => {
     setRoleByBlock((prev) => ({ ...prev, [blockId]: role }));
@@ -944,7 +1045,8 @@ export function ReviewEditorPanel({
       rejectAutoAppliedRules = false,
     ) => {
       const prevText = block.current_text;
-      const addMem = action === "corrected" && (rememberByBlock[block.block_id] ?? true);
+      // Default single-line manual edits to "This occurrence only" unless user explicitly checked Save to book memory.
+      const addMem = action === "corrected" && (rememberByBlock[block.block_id] ?? false);
       const scope = scopeByBlock[block.block_id] ?? "book_only";
       const cType = typeByBlock[block.block_id] || undefined;
       const effectiveRole = overrideRole ?? roleByBlock[block.block_id] ?? block.block_role;
@@ -987,13 +1089,48 @@ export function ReviewEditorPanel({
         edited_text: draftVal,
         action: roleVal === "ignore" ? "ignored" : isTextChanged ? "corrected" : "approved",
         block_role: roleVal,
-        add_to_correction_memory: isTextChanged ? (rememberByBlock[b.block_id] ?? true) : false,
+        add_to_correction_memory: isTextChanged ? (rememberByBlock[b.block_id] ?? false) : false,
         memory_scope: scopeByBlock[b.block_id] ?? "book_only",
         correction_type: typeByBlock[b.block_id] || undefined,
         review_note: hasAutoChanges ? "Auto-correct reviewed & batch-approved" : undefined,
       };
     });
   }, [dirtyBlocks, drafts, roleByBlock, autoCorrectByBlock, rememberByBlock, scopeByBlock, typeByBlock]);
+
+  const handleSaveDraftsOnly = useCallback(async () => {
+    if (dirtyBlocks.length === 0) return;
+    setBusySaveDrafts(true);
+    try {
+      const edits = buildDirtyEditPayloads();
+      if (onBatchSaveAndApprovePage) {
+        await onBatchSaveAndApprovePage(edits, {
+          approveRemainingBlocks: false,
+          markPageApproved: false,
+        });
+      } else {
+        for (const item of edits) {
+          await onSaveEdit(item.block_id, item.edited_text, item.action ?? "corrected", item.review_note, {
+            addToMemory: item.add_to_correction_memory,
+            memoryScope: item.memory_scope,
+            correctionType: item.correction_type,
+            blockRole: item.block_role,
+          });
+        }
+      }
+      onDraftsSnapshotChange?.(`${review.book_id}:${review.page_number}`, {});
+      setSyncNotice(`Saved ${edits.length} line edit(s) on page ${review.page_number}.`);
+    } finally {
+      setBusySaveDrafts(false);
+    }
+  }, [
+    buildDirtyEditPayloads,
+    dirtyBlocks.length,
+    onBatchSaveAndApprovePage,
+    onDraftsSnapshotChange,
+    onSaveEdit,
+    review.book_id,
+    review.page_number,
+  ]);
 
   useEffect(() => {
     if (!onRegisterSaveDrafts) return;
@@ -1055,6 +1192,7 @@ export function ReviewEditorPanel({
     try {
       const edits = buildDirtyEditPayloads();
       await onBatchSaveAndApprovePage(edits);
+      onDraftsSnapshotChange?.(`${review.book_id}:${review.page_number}`, {});
       setAutoCorrectByBlock({});
       setAutoCorrectSnapshot(null);
       setSyncNotice(
@@ -1232,6 +1370,14 @@ export function ReviewEditorPanel({
   }, [flashingBlockId]);
 
   const isDigitalPage = review.page_kind === "digital_text";
+  const pendingCandidate =
+    (review.page_reprocess_candidates ?? []).find(
+      (c) => c.candidate_status === "pending_review",
+    ) ?? null;
+  const acceptedCandidate =
+    (review.page_reprocess_candidates ?? []).find(
+      (c) => c.candidate_status === "accepted" && Boolean(c.previous_primary_run_id),
+    ) ?? null;
 
   return (
     <section
@@ -1240,6 +1386,13 @@ export function ReviewEditorPanel({
       onKeyDown={(e) => {
         if (e.nativeEvent.isComposing) return;
         const mod = e.metaKey || e.ctrlKey;
+        if (mod && e.key.toLowerCase() === "s") {
+          e.preventDefault();
+          if (dirtyBlocks.length > 0 && !busySaveDrafts && !busyBatchApprove) {
+            void handleSaveDraftsOnly();
+          }
+          return;
+        }
         if (mod && e.shiftKey && e.key === "Enter") {
           e.preventDefault();
           void handleApproveEntirePage();
@@ -1258,62 +1411,90 @@ export function ReviewEditorPanel({
         }
       }}
     >
-      {/* Primary compact editor toolbar */}
+      {/* Single clean editorial primary toolbar */}
       <div className="pane-toolbar editor-toolbar-primary" role="toolbar" aria-label="Proofreading editor tools">
-        {usableRuns.length > 0 && !isDigitalPage && (
-          <select
-            aria-label="Primary OCR engine run"
-            className="toolbar-select"
-            value={review.primary_run_id ?? ""}
-            onChange={(e) => onSelectPrimaryRun(e.target.value)}
-          >
-            {usableRuns.map((run) => (
-              <option key={run.ocr_run_id} value={run.ocr_run_id} title={run.model_id ?? undefined}>
-                {formatEngineLabel(run.engine)}
-                {run.status === "partial"
-                  ? ` (${run.progress_current ?? 0}/${run.progress_total ?? "?"})`
-                  : ""}
-              </option>
-            ))}
-          </select>
-        )}
-
         {!isDigitalPage && (
           <>
+            <span
+              className={`save-status-pill ${dirtyBlocks.length > 0 ? "dirty" : "saved"}`}
+              role="status"
+              aria-live="polite"
+              title={
+                dirtyBlocks.length > 0
+                  ? `${dirtyBlocks.length} unsaved draft edit(s) — press Ctrl/⌘+S to save`
+                  : "All line edits on this page are saved"
+              }
+            >
+              {dirtyBlocks.length > 0 ? `● ${dirtyBlocks.length} unsaved` : "✓ Saved"}
+            </span>
+
+            {dirtyBlocks.length > 0 && (
+              <button
+                type="button"
+                className="btn-compact"
+                disabled={busySaveDrafts || busyBatchApprove}
+                title="Save all edited lines on this page without marking the page approved (Ctrl/⌘+S)"
+                onClick={() => void handleSaveDraftsOnly()}
+              >
+                {busySaveDrafts ? "Saving…" : "Save"}
+              </button>
+            )}
+
+            <div className="toolbar-group" role="group" aria-label="Edit history">
+              <button
+                type="button"
+                className="btn-compact"
+                disabled={undoStack.length === 0}
+                title="Undo last committed line change (Ctrl/⌘+Z)"
+                onClick={() => void handleUndo()}
+              >
+                Undo
+              </button>
+              <button
+                type="button"
+                className="btn-compact"
+                disabled={redoStack.length === 0}
+                title="Redo last undone line change (Ctrl/⌘+Shift+Z)"
+                onClick={() => void handleRedo()}
+              >
+                Redo
+              </button>
+            </div>
+
             <button
               type="button"
               className="btn-compact"
               aria-pressed={filterFlagged}
+              title="Show only lines with low confidence, engine disagreement, or suggestions"
               onClick={() => setFilterFlagged((v) => !v)}
             >
-              Flagged Only ({flaggedCount})
+              Flagged ({flaggedCount})
             </button>
 
             {flaggedCount > 0 && (
               <button
                 type="button"
                 className="btn-compact"
-                title="Jump to the next line with low confidence, disagreement, or suggestion"
+                title="Jump to the next line requiring attention"
                 onClick={handleJumpNextFlagged}
               >
                 Next Issue ▾
               </button>
             )}
+
+            <input
+              type="search"
+              lang="te"
+              className="editor-search-input"
+              aria-label="Filter lines on this page"
+              placeholder="Filter lines…"
+              value={lineSearch}
+              onChange={(e) => setLineSearch(e.target.value)}
+            />
           </>
         )}
 
         <div className="toolbar-group toolbar-end">
-          {onAutocorrectPage && !isDigitalPage && review.blocks.length > 0 && (
-            <button
-              type="button"
-              className="btn-compact autocorr-btn"
-              disabled={busyAutocorrect || busyBatchApprove}
-              title="Propose Telugu OCR fixes using Correction Memory, Dictionary, and sentence context"
-              onClick={() => void handleRunAutocorrect()}
-            >
-              {busyAutocorrect ? "Checking…" : "✨ Auto-Correct Page"}
-            </button>
-          )}
           {autoCorrectSnapshot && (
             <button
               type="button"
@@ -1325,170 +1506,339 @@ export function ReviewEditorPanel({
               ↩ Revert Auto-Correct
             </button>
           )}
-          <span
-            className={`badge ${
-              review.review_status === "approved"
-                ? "ok"
-                : review.review_status === "needs_attention"
-                  ? "warn"
-                  : ""
-            }`.trim()}
-            title="Current page review status"
-          >
-            {formatReviewStatus(review.review_status)}
-          </span>
-          <button
-            type="button"
-            className="primary btn-compact"
-            disabled={busyBatchApprove || busyAutocorrect}
-            title="Save all edited lines and mark this page Approved (Ctrl/⌘+Shift+Enter)"
-            onClick={() => void handleApproveEntirePage()}
-          >
-            {busyBatchApprove
-              ? "Saving…"
-              : onBatchSaveAndApprovePage && dirtyBlocks.length > 0
-                ? `Save All (${dirtyBlocks.length}) & Approve Page`
-                : "Approve Page"}
-          </button>
-        </div>
-      </div>
 
-      {/* Slim secondary utility bar */}
-      <div className="pane-subtoolbar" role="toolbar" aria-label="Editor utilities">
-        {!isDigitalPage && (
-          <input
-            type="search"
-            lang="te"
-            className="editor-search-input"
-            aria-label="Filter lines on this page"
-            placeholder="Filter lines…"
-            value={lineSearch}
-            onChange={(e) => setLineSearch(e.target.value)}
-          />
-        )}
-
-        <div className="toolbar-group" role="group" aria-label="Telugu text size">
-          <button
-            type="button"
-            className="btn-compact"
-            aria-label="Decrease Telugu font size"
-            title="Smaller Telugu text"
-            onClick={() => setTeluguFontScale((s) => Math.max(0.85, Number((s - 0.15).toFixed(2))))}
-          >
-            A−
-          </button>
-          <button
-            type="button"
-            className="btn-compact"
-            aria-label="Increase Telugu font size"
-            title="Larger Telugu text"
-            onClick={() => setTeluguFontScale((s) => Math.min(1.6, Number((s + 0.15).toFixed(2))))}
-          >
-            A+
-          </button>
-        </div>
-
-        {onSyncToScan && (
-          <div className="toolbar-group" role="group" aria-label="Scan sync controls">
-            <button
-              type="button"
-              className="btn-compact sync-trigger-btn"
-              disabled={!selectedBlockId}
-              title="Scroll source scan to the selected line"
-              aria-label="Sync to selected block on scan"
-              onClick={onSyncToScan}
-            >
-              ⌖ Sync
-            </button>
-            {onToggleAutoSync && (
-              <button
-                type="button"
-                className="btn-compact"
-                aria-pressed={autoSync}
-                title="Automatically scroll scan when selecting a line"
-                onClick={onToggleAutoSync}
-              >
-                Auto-Sync
-              </button>
-            )}
-          </div>
-        )}
-
-        <div className="toolbar-group" role="group" aria-label="Edit history">
-          <button
-            type="button"
-            className="btn-compact"
-            disabled={undoStack.length === 0}
-            onClick={() => void handleUndo()}
-          >
-            Undo
-          </button>
-          <button
-            type="button"
-            className="btn-compact"
-            disabled={redoStack.length === 0}
-            onClick={() => void handleRedo()}
-          >
-            Redo
-          </button>
-        </div>
-
-        <div className="toolbar-group toolbar-end">
-          {onAddManualBlock && !isDigitalPage && (
-            <button
-              type="button"
-              className="btn-compact"
-              aria-pressed={showAddManualLine}
-              onClick={() => setShowAddManualLine((v) => !v)}
-            >
-              ＋ Add Line
-            </button>
-          )}
-          {onBatchApproveUnflagged && !isDigitalPage && review.blocks.length > 0 && (
-            <button
-              type="button"
-              className="btn-compact"
-              title="Approve all unflagged blocks on this page"
-              onClick={() => void onBatchApproveUnflagged()}
-            >
-              Approve Unflagged
-            </button>
-          )}
-          {onToggleAutoAdvance && (
-            <button
-              type="button"
-              className="btn-compact"
-              aria-pressed={autoAdvance}
-              title="Automatically advance to the next pending page after approving this page"
-              onClick={onToggleAutoAdvance}
-            >
-              Auto-Next
-            </button>
-          )}
           {review.review_status !== "needs_attention" && (
             <button
               type="button"
               className="btn-compact"
               disabled={busyBatchApprove}
-              title="Save any edits and mark this page as Needs Attention"
+              title="Save any edits and mark this page as Needs Attention for later review"
               onClick={() => void handleFlagNeedsAttention()}
             >
               ⚑ Flag Page
             </button>
           )}
-          {onToggleKeyboard && (
+
+          <button
+            type="button"
+            className="primary btn-compact"
+            disabled={busyBatchApprove || busyAutocorrect}
+            title={
+              flaggedCount > 0
+                ? `${flaggedCount} flagged line(s) on this page — saves edits and marks page Approved (Ctrl/⌘+Shift+Enter)`
+                : "Save all edited lines and mark this page Approved (Ctrl/⌘+Shift+Enter)"
+            }
+            onClick={() => void handleApproveEntirePage()}
+          >
+            {busyBatchApprove
+              ? "Saving…"
+              : onBatchSaveAndApprovePage && dirtyBlocks.length > 0
+                ? autoAdvance
+                  ? `Save (${dirtyBlocks.length}) & Approve →`
+                  : `Save All (${dirtyBlocks.length}) & Approve Page`
+                : autoAdvance
+                  ? "Approve & Next"
+                  : "Approve Page"}
+          </button>
+
+          {/* Contextual Advanced Menu */}
+          <div ref={moreMenuRef} className="popover-menu-wrap">
             <button
               type="button"
               className="btn-compact"
-              aria-pressed={keyboardOpen}
-              title="Open on-screen Telugu InScript & Phonetic keyboard"
-              onClick={onToggleKeyboard}
+              aria-haspopup="dialog"
+              aria-expanded={moreMenuOpen}
+              aria-controls={moreMenuOpen ? moreMenuId : undefined}
+              aria-label="More proofreading tools"
+              title="Reprocess OCR, Auto-Correct, Reference Lookup, Typography, and Advanced Options"
+              onClick={() => setMoreMenuOpen((v) => !v)}
             >
-              ⌨
+              ⋯ More
+            </button>
+
+            {moreMenuOpen && (
+              <div
+                id={moreMenuId}
+                className="popover-menu-panel"
+                role="dialog"
+                aria-label="Advanced page tools"
+              >
+                <div className="popover-menu-section">
+                  <span className="popover-menu-heading">Page OCR &amp; Assistance</span>
+                  {onOpenReprocessPage && !isDigitalPage && (
+                    <div style={{ display: "flex", alignItems: "center", gap: "0.3rem" }}>
+                      <button
+                        type="button"
+                        className="popover-menu-item"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          onOpenReprocessPage();
+                        }}
+                      >
+                        <span>↻ Reprocess OCR (This Page)</span>
+                      </button>
+                      <HelpTip
+                        title="Reprocess OCR"
+                        description="Reruns OCR on this page only and applies your book's approved rules, vocabulary, and character patterns."
+                        whenToUse="Use after approving 5+ earlier pages when this page has poor recognition."
+                        warning="Safe: opens a side-by-side comparison first and never overwrites manual edits silently."
+                      />
+                    </div>
+                  )}
+
+                  {onAutocorrectPage && !isDigitalPage && review.blocks.length > 0 && (
+                    <div style={{ display: "flex", alignItems: "center", gap: "0.3rem" }}>
+                      <button
+                        type="button"
+                        className="popover-menu-item"
+                        disabled={busyAutocorrect || busyBatchApprove}
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          void handleRunAutocorrect();
+                        }}
+                      >
+                        <span>{busyAutocorrect ? "Checking…" : "✨ Auto-Correct Page"}</span>
+                      </button>
+                      <HelpTip
+                        title="Auto-Correct Page"
+                        description="Proposes deterministic fixes in your unsaved drafts using Correction Memory, the Telugu lexicon, and sentence context."
+                        whenToUse="Use before manually editing a noisy page; review proposals before saving."
+                      />
+                    </div>
+                  )}
+
+                  {onOpenReferenceQuickLookup && (
+                    <button
+                      type="button"
+                      className="popover-menu-item"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        onOpenReferenceQuickLookup();
+                      }}
+                    >
+                      <span>Reference Library Lookup</span>
+                      <span className="hint-text">→</span>
+                    </button>
+                  )}
+
+                  {onAddManualBlock && !isDigitalPage && (
+                    <button
+                      type="button"
+                      className="popover-menu-item"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setShowAddManualLine((v) => !v);
+                      }}
+                    >
+                      <span>＋ Add Missed Line</span>
+                    </button>
+                  )}
+
+                  {onBatchApproveUnflagged && !isDigitalPage && review.blocks.length > 0 && (
+                    <button
+                      type="button"
+                      className="popover-menu-item"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        void onBatchApproveUnflagged();
+                      }}
+                    >
+                      <span>✓ Approve All Unflagged Lines</span>
+                    </button>
+                  )}
+                </div>
+
+                {usableRuns.length > 0 && !isDigitalPage && (
+                  <div className="popover-menu-section">
+                    <span className="popover-menu-heading">Active OCR Engine Run</span>
+                    <select
+                      aria-label="Primary OCR engine run"
+                      className="toolbar-select"
+                      style={{ width: "100%" }}
+                      value={review.primary_run_id ?? ""}
+                      onChange={(e) => {
+                        onSelectPrimaryRun(e.target.value);
+                        setMoreMenuOpen(false);
+                      }}
+                    >
+                      {usableRuns.map((run) => (
+                        <option
+                          key={run.ocr_run_id}
+                          value={run.ocr_run_id}
+                          title={run.model_id ?? undefined}
+                        >
+                          {formatEngineLabel(run.engine)}
+                          {run.status === "partial"
+                            ? ` (${run.progress_current ?? 0}/${run.progress_total ?? "?"})`
+                            : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <div className="popover-menu-section">
+                  <span className="popover-menu-heading">Reading &amp; Sync</span>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: "0.4rem",
+                    }}
+                  >
+                    <span className="hint-text">Telugu Text Size</span>
+                    <div className="toolbar-group" role="group" aria-label="Telugu text size">
+                      <button
+                        type="button"
+                        className="btn-compact"
+                        aria-label="Decrease Telugu font size"
+                        onClick={() =>
+                          setTeluguFontScale((s) => Math.max(0.85, Number((s - 0.1).toFixed(2))))
+                        }
+                      >
+                        A−
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-compact"
+                        aria-label="Increase Telugu font size"
+                        onClick={() =>
+                          setTeluguFontScale((s) => Math.min(1.6, Number((s + 0.1).toFixed(2))))
+                        }
+                      >
+                        A+
+                      </button>
+                    </div>
+                  </div>
+
+                  {onToggleAutoSync && (
+                    <div style={{ display: "flex", alignItems: "center", gap: "0.3rem" }}>
+                      <button
+                        type="button"
+                        className="popover-menu-item"
+                        aria-pressed={autoSync}
+                        onClick={onToggleAutoSync}
+                      >
+                        <span>⌖ Sync Scroll (Scan ↔ Editor)</span>
+                        <span className="hint-text">{autoSync ? "On" : "Off"}</span>
+                      </button>
+                      <HelpTip
+                        title="Sync Scroll"
+                        description="Automatically scrolls the scanned page and text editor to the matching line when you click a line. Does not save edits."
+                      />
+                    </div>
+                  )}
+
+                  {onSyncToScan && (
+                    <button
+                      type="button"
+                      className="popover-menu-item"
+                      disabled={!selectedBlockId}
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        onSyncToScan();
+                      }}
+                    >
+                      <span>⌖ Locate Selected Line on Scan</span>
+                    </button>
+                  )}
+
+                  {onToggleAutoAdvance && (
+                    <button
+                      type="button"
+                      className="popover-menu-item"
+                      aria-pressed={autoAdvance}
+                      onClick={onToggleAutoAdvance}
+                    >
+                      <span>Advance to Next Page on Approve</span>
+                      <span className="hint-text">{autoAdvance ? "On" : "Off"}</span>
+                    </button>
+                  )}
+
+                  {onToggleKeyboard && (
+                    <button
+                      type="button"
+                      className="popover-menu-item"
+                      aria-pressed={keyboardOpen}
+                      onClick={() => {
+                        onToggleKeyboard();
+                        setMoreMenuOpen(false);
+                      }}
+                    >
+                      <span>⌨ Telugu Virtual Keyboard</span>
+                      <span className="hint-text">{keyboardOpen ? "On" : "Off"}</span>
+                    </button>
+                  )}
+
+                  {onToggleFocusMode && (
+                    <button
+                      type="button"
+                      className="popover-menu-item"
+                      aria-pressed={focusMode}
+                      onClick={() => {
+                        onToggleFocusMode();
+                        setMoreMenuOpen(false);
+                      }}
+                    >
+                      <span>Distraction-Free Focus Mode</span>
+                      <span className="hint-text">{focusMode ? "On" : "Off"}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Reprocess OCR Candidate Review / Restore Banner */}
+      {pendingCandidate && (
+        <div className="reprocess-banner" role="status">
+          <span>
+            {pendingCandidate.run_status === "completed"
+              ? `New OCR candidate ready (${formatEngineLabel(pendingCandidate.engine)}) — existing text is untouched until you accept.`
+              : pendingCandidate.run_status === "failed"
+                ? `Page OCR reprocess failed (${pendingCandidate.error_summary || "error"}) — previous text preserved safely.`
+                : `Reprocessing Page ${review.page_number} with ${formatEngineLabel(pendingCandidate.engine)}…`}
+          </span>
+          {onCompareReprocessCandidate && pendingCandidate.run_status === "completed" && (
+            <button
+              type="button"
+              className="primary btn-compact"
+              onClick={() => onCompareReprocessCandidate(pendingCandidate)}
+            >
+              Compare New OCR
             </button>
           )}
         </div>
-      </div>
+      )}
+
+      {!pendingCandidate && acceptedCandidate && onRestorePreviousReprocess && (
+        <div className="reprocess-banner warn" role="status">
+          <span>
+            Viewing accepted reprocessed OCR ({formatEngineLabel(acceptedCandidate.engine)}). Previous version is preserved.
+          </span>
+          <div className="badge-row">
+            {onCompareReprocessCandidate && (
+              <button
+                type="button"
+                className="btn-compact"
+                onClick={() => onCompareReprocessCandidate(acceptedCandidate)}
+              >
+                Compare Versions
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-compact"
+              onClick={() => void onRestorePreviousReprocess(acceptedCandidate)}
+            >
+              ↩ Restore Previous Version
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Tablet/Mobile sticky synchronized line-crop preview (hidden on wide desktop via CSS) */}
       {!isDigitalPage && selectedBlock && (
@@ -1679,7 +2029,7 @@ export function ReviewEditorPanel({
               isSelected={block.block_id === selectedBlockId}
               isFlashing={block.block_id === flashingBlockId}
               isBusy={busyBlockId === block.block_id || busyBatchApprove}
-              remember={rememberByBlock[block.block_id] ?? true}
+              remember={rememberByBlock[block.block_id] ?? false}
               scope={scopeByBlock[block.block_id] ?? "book_only"}
               correctionType={typeByBlock[block.block_id] ?? ""}
               autoCorrectChanges={autoCorrectByBlock[block.block_id]}
@@ -1689,6 +2039,10 @@ export function ReviewEditorPanel({
               onStepBlock={handleStepBlock}
               onLocateBlockOnScan={onLocateBlockOnScan}
               onLookupWord={onLookupWord}
+              onAddWordToDictionary={onAddWordToDictionary}
+              onLookupInReferenceLibrary={
+                onOpenReferenceQuickLookup ? (w) => onOpenReferenceQuickLookup(w) : undefined
+              }
               onDraftChange={handleDraftChange}
               onRoleChange={handleRoleChange}
               onRememberChange={handleRememberChange}

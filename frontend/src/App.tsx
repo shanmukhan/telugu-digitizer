@@ -5,7 +5,11 @@ import {
   autocorrectPage,
   batchSavePage,
   cancelOcrRun,
+  comparePageReprocess,
+  createCustomDictionaryWord,
   createManualPageBlock,
+  decidePageReprocess,
+  deleteBook,
   getBookCalibration,
   getHostCapabilities,
   getOcrRunStatus,
@@ -19,6 +23,7 @@ import {
   resumeOcrRun,
   startBookCalibration,
   startOcrRun,
+  startPageReprocess,
   submitBlockEdit,
   updateBookState,
   updatePageDigitalText,
@@ -29,16 +34,27 @@ import { BookUploadForm } from "./components/BookUploadForm";
 import { CorrectionMemoryPanel } from "./components/CorrectionMemoryPanel";
 import { DictionaryPanel } from "./components/DictionaryPanel";
 import { ExportPanel } from "./components/ExportPanel";
-import { ImportBookDialog } from "./components/ImportBookDialog";
+import { HelpCenterDialog } from "./components/HelpCenterDialog";
+import { ManageBooksDialog } from "./components/ManageBooksDialog";
+import {
+  NewBookWizardDialog,
+  type NewBookProcessingPlan,
+} from "./components/NewBookWizardDialog";
 import { OcrRunnerDrawer } from "./components/OcrRunnerDrawer";
 import {
   OcrProgressStrip,
   mergeBookRunsWithLiveStatuses,
 } from "./components/OcrStatusBar";
+import { OnboardingWalkthrough } from "./components/OnboardingWalkthrough";
 import { PageRail } from "./components/PageRail";
 import { QuickLookupDialog } from "./components/QuickLookupDialog";
+import { ReferenceLibraryPanel } from "./components/ReferenceLibraryPanel";
+import { ReprocessCompareDialog } from "./components/ReprocessCompareDialog";
+import {
+  ReprocessPageDialog,
+  type ReprocessPageOptions,
+} from "./components/ReprocessPageDialog";
 import { ReviewEditorPanel, type SaveEditOptions } from "./components/ReviewEditorPanel";
-import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { SourcePageViewer } from "./components/SourcePageViewer";
 import { WelcomeHero } from "./components/StudioChrome";
 import { SwitchBookDialog } from "./components/SwitchBookDialog";
@@ -55,6 +71,8 @@ import type {
   HostCapabilities,
   OCRRunStatus,
   PageAutocorrectResponse,
+  PageReprocessCandidateSummary,
+  PageReprocessCompareResponse,
   PageReviewPayload,
   PageSummary,
   ReviewBlock,
@@ -70,6 +88,14 @@ import {
   insertTextAtCursor,
   isEditableTextElement,
 } from "./utils/teluguInput";
+import {
+  type TeluguFontPreference,
+  type ThemePreference,
+  applyTeluguFontPreference,
+  applyThemePreference,
+  readStoredTeluguFont,
+  readStoredTheme,
+} from "./utils/theme";
 
 function parseInitialUrlParams(): {
   view: WorkspaceView;
@@ -83,7 +109,10 @@ function parseInitialUrlParams(): {
   const params = new URLSearchParams(window.location.search);
   const rawView = params.get("view");
   const view: WorkspaceView =
-    rawView === "dictionary" || rawView === "memory" || rawView === "export"
+    rawView === "references" ||
+    rawView === "dictionary" ||
+    rawView === "memory" ||
+    rawView === "export"
       ? rawView
       : "review";
   const bookId = params.get("book") || null;
@@ -118,18 +147,53 @@ export function App() {
     openImport: boolean;
   }>({ open: false, targetBookId: null, openImport: false });
 
-  // Proofreading UX preferences
+  // Proofreading UX preferences (persisted where appropriate)
+  const [themePreference, setThemePreference] = useState<ThemePreference>(() => readStoredTheme());
+  const [teluguFont, setTeluguFont] = useState<TeluguFontPreference>(() => readStoredTeluguFont());
+  const [focusMode, setFocusMode] = useState(false);
   const [autoSyncBlocks, setAutoSyncBlocks] = useState(true);
   const [autoAdvancePage, setAutoAdvancePage] = useState(true);
-  const [pageRailOpen, setPageRailOpen] = useState(false);
+  const [pageRailOpen, setPageRailOpen] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("telugu-digitizer-page-rail-open") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [onboardingVisible, setOnboardingVisible] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("telugu-digitizer-onboarding-done") !== "1";
+    } catch {
+      return false;
+    }
+  });
   const [pageFilter, setPageFilter] = useState<"all" | "pending" | "approved" | "needs_attention">("all");
   const [mobilePane, setMobilePane] = useState<"editor" | "scan">("editor");
 
+  // Preserve unsaved line drafts when user visits Reference Library or Dictionary
+  const draftsByPageRef = useRef<Record<string, Record<string, string>>>({});
+
   // Modals, drawers & overlays
   const [importDialogOpen, setImportDialogOpen] = useState(false);
+  const [manageBooksOpen, setManageBooksOpen] = useState(false);
   const [ocrDrawerOpen, setOcrDrawerOpen] = useState(false);
-  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [helpCenterOpen, setHelpCenterOpen] = useState(false);
+  const [helpCenterTopic, setHelpCenterTopic] = useState<string>("getting-started");
   const [quickLookupWord, setQuickLookupWord] = useState<string | null>(null);
+  const [referenceDrawerOpen, setReferenceDrawerOpen] = useState(false);
+  const [referenceDrawerQuery, setReferenceDrawerQuery] = useState("");
+  const [reprocessDialogOpen, setReprocessDialogOpen] = useState(false);
+  const [busyReprocessStart, setBusyReprocessStart] = useState(false);
+  const [reprocessCompareOpen, setReprocessCompareOpen] = useState(false);
+  const [reprocessComparison, setReprocessComparison] =
+    useState<PageReprocessCompareResponse | null>(null);
+  const [loadingComparison, setLoadingComparison] = useState(false);
+  const [busyReprocessDecision, setBusyReprocessDecision] = useState(false);
+  const activeReprocessWatchRef = useRef<{
+    bookId: string;
+    pageNumber: number;
+    candidateRunId: string;
+  } | null>(null);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const lastEditableRef = useRef<EditableTextElement | null>(null);
   const [keyboardTargetLabel, setKeyboardTargetLabel] = useState<string | null>(null);
@@ -383,7 +447,24 @@ export function App() {
     setSwitchDialogState({ open: true, targetBookId: null, openImport: false });
   }, []);
 
-  // Global keyboard shortcuts ([ toggles PageRail, ? opens shortcuts, Alt+←/→ flips pages)
+  // Sync theme, font, and PageRail preference to DOM & localStorage
+  useEffect(() => {
+    applyThemePreference(themePreference);
+  }, [themePreference]);
+
+  useEffect(() => {
+    applyTeluguFontPreference(teluguFont);
+  }, [teluguFont]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("telugu-digitizer-page-rail-open", pageRailOpen ? "1" : "0");
+    } catch {
+      // ignore
+    }
+  }, [pageRailOpen]);
+
+  // Global keyboard shortcuts ([ toggles PageRail, ? and Ctrl+/ open Help/Shortcuts, Alt+←/→ flips pages)
   useEffect(() => {
     function handleGlobalKeyDown(e: KeyboardEvent) {
       if (e.isComposing) return;
@@ -392,6 +473,13 @@ export function App() {
         isEditableTextElement(active) ||
         (active instanceof HTMLElement &&
           (active.tagName === "SELECT" || active.isContentEditable));
+
+      if ((e.ctrlKey || e.metaKey) && e.key === "/") {
+        e.preventDefault();
+        setHelpCenterTopic("shortcuts");
+        setHelpCenterOpen(true);
+        return;
+      }
 
       if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
         if (e.key === "ArrowRight" && activeView === "review" && selectedBook) {
@@ -413,7 +501,8 @@ export function App() {
         setPageRailOpen((v) => !v);
       } else if (e.key === "?") {
         e.preventDefault();
-        setShortcutsOpen(true);
+        setHelpCenterTopic("shortcuts");
+        setHelpCenterOpen(true);
       }
     }
 
@@ -574,6 +663,19 @@ export function App() {
         if (finishedRun && !cancelled) {
           const isZeroPartial =
             finishedRun.status === "partial" && (finishedRun.progress_current ?? 0) === 0;
+          const watched = activeReprocessWatchRef.current;
+          if (
+            watched &&
+            watched.candidateRunId === finishedRun.ocr_run_id &&
+            finishedRun.status === "completed"
+          ) {
+            activeReprocessWatchRef.current = null;
+            void openCompareDialog(
+              watched.bookId,
+              watched.pageNumber,
+              watched.candidateRunId,
+            );
+          }
           handleStatusBanner(
             finishedRun.status === "failed" || isZeroPartial
               ? "error"
@@ -619,7 +721,7 @@ export function App() {
     };
   }, [activeRunIdsKey, selectedBookId, refreshBookDetail, refreshReview, handleStatusBanner]);
 
-  async function handleUpload(formData: FormData) {
+  async function handleUpload(formData: FormData, plan?: NewBookProcessingPlan) {
     setBusyUpload(true);
     try {
       const res = await uploadBook(formData);
@@ -630,6 +732,61 @@ export function App() {
       setSelectedBlockId(null);
       setDirtyBlockCount(0);
       setActiveView("review");
+      setImportDialogOpen(false);
+
+      if (plan && plan.action === "calibrate_5" && !res.duplicate) {
+        try {
+          const created = await startBookCalibration(res.book_id, {
+            startPage: Math.min(plan.calibrationStartPage, res.page_count),
+            calibrationPageCount: Math.min(
+              plan.calibrationPageCount,
+              Math.max(1, res.page_count - plan.calibrationStartPage + 1),
+            ),
+            endPage: res.page_count,
+            engines: plan.engines,
+            renderDpi: plan.renderDpi,
+          });
+          setCalibration(created.calibration);
+          const ids = created.ocr_run_ids.length > 0 ? created.ocr_run_ids : [created.ocr_run_id];
+          const statuses = await Promise.all(ids.map((id) => getOcrRunStatus(id)));
+          setLiveStatuses((prev) => {
+            const next = { ...prev };
+            for (const st of statuses) next[st.ocr_run_id] = st;
+            return next;
+          });
+          await refreshBookDetail(res.book_id);
+          setSelectedPageNumber(Math.min(plan.calibrationStartPage, res.page_count));
+          handleStatusBanner(
+            "success",
+            `Created "${res.title}" (${res.page_count} pages) and started ${plan.calibrationPageCount}-page Calibration OCR.`,
+          );
+          return;
+        } catch {
+          // Fall through to book-created banner if OCR launch failed (e.g., born-digital PDF)
+        }
+      } else if (plan && plan.action === "full_ocr" && !res.duplicate) {
+        try {
+          const created = await startOcrRun(res.book_id, plan.engines, {
+            renderDpi: plan.renderDpi,
+          });
+          const ids = created.ocr_run_ids.length > 0 ? created.ocr_run_ids : [created.ocr_run_id];
+          const statuses = await Promise.all(ids.map((id) => getOcrRunStatus(id)));
+          setLiveStatuses((prev) => {
+            const next = { ...prev };
+            for (const st of statuses) next[st.ocr_run_id] = st;
+            return next;
+          });
+          await refreshBookDetail(res.book_id);
+          handleStatusBanner(
+            "success",
+            `Created "${res.title}" (${res.page_count} pages) and started Full-Book OCR.`,
+          );
+          return;
+        } catch {
+          // Fall through smoothly
+        }
+      }
+
       handleStatusBanner(
         "success",
         res.duplicate
@@ -644,6 +801,145 @@ export function App() {
       throw err;
     } finally {
       setBusyUpload(false);
+    }
+  }
+
+  async function handleDeleteBook(bookId: string) {
+    try {
+      await deleteBook(bookId);
+      if (bookId === selectedBookId) {
+        setSelectedBookId(null);
+        setReview(null);
+        setPages([]);
+        setRuns([]);
+        setCalibration(null);
+        setDirtyBlockCount(0);
+      }
+      await refreshBooks();
+      handleStatusBanner("success", "Book and all associated files permanently deleted.");
+    } catch (err) {
+      handleStatusBanner(
+        "error",
+        err instanceof ApiClientError
+          ? `${err.code}: ${err.message}`
+          : "Failed to delete book.",
+      );
+      throw err;
+    }
+  }
+
+  const openCompareDialog = useCallback(
+    async (bookId: string, pageNumber: number, candidateRunId: string) => {
+      setReprocessCompareOpen(true);
+      setLoadingComparison(true);
+      try {
+        const cmp = await comparePageReprocess(bookId, pageNumber, candidateRunId);
+        setReprocessComparison(cmp);
+      } catch (err) {
+        setReprocessCompareOpen(false);
+        handleStatusBanner(
+          "error",
+          err instanceof ApiClientError
+            ? `${err.code}: ${err.message}`
+            : "Failed to load OCR comparison.",
+        );
+      } finally {
+        setLoadingComparison(false);
+      }
+    },
+    [handleStatusBanner],
+  );
+
+  async function handleSubmitPageReprocess(options: ReprocessPageOptions) {
+    if (!selectedBookId || !review) return;
+    setBusyReprocessStart(true);
+    try {
+      const started = await startPageReprocess(selectedBookId, review.page_number, options);
+      setReprocessDialogOpen(false);
+      activeReprocessWatchRef.current = {
+        bookId: selectedBookId,
+        pageNumber: review.page_number,
+        candidateRunId: started.candidate_run_id,
+      };
+      const st = await getOcrRunStatus(started.candidate_run_id);
+      setLiveStatuses((prev) => ({ ...prev, [st.ocr_run_id]: st }));
+      await Promise.all([
+        refreshBookDetail(selectedBookId),
+        refreshReview(selectedBookId, review.page_number, selectedPrimaryRunId),
+      ]);
+      if (st.status === "completed") {
+        activeReprocessWatchRef.current = null;
+        await openCompareDialog(selectedBookId, review.page_number, started.candidate_run_id);
+      } else {
+        handleStatusBanner(
+          "info",
+          `Reprocessing Page ${review.page_number} with ${formatEngineLabel(started.engine)} (${started.learning_context.active_book_rules_count} book rules). Existing edits are safely preserved.`,
+        );
+      }
+    } catch (err) {
+      handleStatusBanner(
+        "error",
+        err instanceof ApiClientError
+          ? `${err.code}: ${err.message}`
+          : "Failed to start single-page OCR reprocess.",
+      );
+    } finally {
+      setBusyReprocessStart(false);
+    }
+  }
+
+  async function handleDecidePageReprocess(
+    decision: "accept" | "reject" | "restore_previous",
+    explicitCandidate?: PageReprocessCandidateSummary,
+  ) {
+    if (!selectedBookId) return;
+    const targetRunId =
+      explicitCandidate?.candidate_run_id ?? reprocessComparison?.candidate_run_id;
+    const targetPage = reprocessComparison?.page_number ?? selectedPageNumber;
+    if (!targetRunId) return;
+
+    setBusyReprocessDecision(true);
+    try {
+      await decidePageReprocess(selectedBookId, targetPage, targetRunId, decision);
+      setReprocessCompareOpen(false);
+      setReprocessComparison(null);
+      setSelectedPrimaryRunId(null);
+      await Promise.all([
+        refreshBooks(),
+        refreshBookDetail(selectedBookId),
+        refreshReview(selectedBookId, targetPage, null),
+      ]);
+      handleStatusBanner(
+        "success",
+        decision === "accept"
+          ? `Accepted new OCR candidate on Page ${targetPage} (previous version can be restored anytime).`
+          : decision === "restore_previous"
+            ? `Restored previous OCR version and text on Page ${targetPage}.`
+            : `Rejected candidate OCR on Page ${targetPage}; previous text kept untouched.`,
+      );
+    } catch (err) {
+      handleStatusBanner(
+        "error",
+        err instanceof ApiClientError
+          ? `${err.code}: ${err.message}`
+          : "Failed to apply OCR decision.",
+      );
+    } finally {
+      setBusyReprocessDecision(false);
+    }
+  }
+
+  async function handleAddWordToGlobalDictionary(word: string) {
+    try {
+      await createCustomDictionaryWord({ word });
+      handleStatusBanner("success", `Added "${word}" to the global custom Telugu dictionary.`);
+    } catch (err) {
+      handleStatusBanner(
+        "error",
+        err instanceof ApiClientError
+          ? `${err.code}: ${err.message}`
+          : "Failed to add word to global dictionary.",
+      );
     }
   }
 
@@ -1269,14 +1565,16 @@ export function App() {
         approveRemainingBlocks: options?.approveRemainingBlocks ?? true,
         markPageApproved: options?.markPageApproved ?? true,
       });
-      const nextPending = autoAdvancePage
-        ? (pages.find(
-            (p) => p.page_number > selectedPageNumber && p.review_status !== "approved",
-          ) ??
-          pages.find(
-            (p) => p.page_number !== selectedPageNumber && p.review_status !== "approved",
-          ))
-        : undefined;
+      const isApproval = options?.markPageApproved ?? true;
+      const nextPending =
+        isApproval && autoAdvancePage
+          ? (pages.find(
+              (p) => p.page_number > selectedPageNumber && p.review_status !== "approved",
+            ) ??
+            pages.find(
+              (p) => p.page_number !== selectedPageNumber && p.review_status !== "approved",
+            ))
+          : undefined;
       if (nextPending) {
         // Avoid discarding a redundant refreshReview() for the old page right before navigating away.
         await refreshBookDetail(selectedBookId);
@@ -1287,6 +1585,7 @@ export function App() {
         ]);
       }
       setDirtyBlockCount(0);
+      delete draftsByPageRef.current[`${selectedBookId}:${selectedPageNumber}`];
       const memNote =
         res.correction_memory_created_count > 0
           ? `, +${res.correction_memory_created_count} memory rule(s)`
@@ -1300,7 +1599,9 @@ export function App() {
       }
       handleStatusBanner(
         "success",
-        `Page ${selectedPageNumber} approved (${res.saved_edits_count} edited, ${res.approved_blocks_count} approved${memNote})${nextMsg}.`,
+        isApproval
+          ? `Page ${selectedPageNumber} approved (${res.saved_edits_count} edited, ${res.approved_blocks_count} approved${memNote})${nextMsg}.`
+          : `Saved ${res.saved_edits_count} draft edit(s) on Page ${selectedPageNumber}${memNote}.`,
       );
     } catch (err) {
       handleStatusBanner(
@@ -1359,6 +1660,16 @@ export function App() {
     () => pages.filter((p) => p.review_status === "approved").length,
     [pages],
   );
+  const flaggedPagesCount = useMemo(
+    () => pages.filter((p) => p.review_status === "needs_attention").length,
+    [pages],
+  );
+  const ocrCoveredPagesCount = useMemo(() => {
+    if (!selectedBook) return 0;
+    const fromRuns = bookOcrCoverage?.coveredPagesCount ?? 0;
+    const fromSummary = selectedBook.ocr_covered_pages_count ?? 0;
+    return Math.min(selectedBook.page_count, Math.max(fromRuns, fromSummary));
+  }, [bookOcrCoverage?.coveredPagesCount, selectedBook]);
   const approvalPercent = useMemo(() => {
     const total = selectedBook?.page_count ?? pages.length;
     return total > 0 ? Math.round((approvedPagesCount / total) * 100) : 0;
@@ -1461,7 +1772,14 @@ export function App() {
   const handleSelectView = useCallback(
     (nextView: WorkspaceView) => {
       if (nextView === activeView) return;
-      if (activeView === "review" && !confirmDiscardIfDirty(`switch to ${nextView}`)) return;
+      // Preserve unsaved line drafts seamlessly when consulting Reference Library, Dictionary, or Learning & Memory!
+      if (
+        activeView === "review" &&
+        nextView === "export" &&
+        !confirmDiscardIfDirty(`switch to ${nextView}`)
+      ) {
+        return;
+      }
       if (nextView !== "dictionary") {
         setDictionaryReturnContext(false);
       }
@@ -1469,6 +1787,24 @@ export function App() {
     },
     [activeView, confirmDiscardIfDirty],
   );
+
+  function dismissOnboarding() {
+    setOnboardingVisible(false);
+    try {
+      window.localStorage.setItem("telugu-digitizer-onboarding-done", "1");
+    } catch {
+      // ignore
+    }
+  }
+
+  function replayOnboarding() {
+    setOnboardingVisible(true);
+    try {
+      window.localStorage.removeItem("telugu-digitizer-onboarding-done");
+    } catch {
+      // ignore
+    }
+  }
 
   function commitSubbarPageJump() {
     if (!selectedBook) return;
@@ -1481,7 +1817,15 @@ export function App() {
   }
 
   return (
-    <div className={keyboardOpen ? "app-shell has-keyboard" : "app-shell"}>
+    <div
+      className={[
+        "app-shell",
+        keyboardOpen ? "has-keyboard" : "",
+        focusMode ? "focus-mode" : "",
+      ]
+        .filter(Boolean)
+        .join(" ")}
+    >
       <a href="#main-workspace" className="skip-link visually-hidden">
         Skip to workspace
       </a>
@@ -1492,13 +1836,27 @@ export function App() {
         runs={mergedRuns}
         activeView={activeView}
         keyboardOpen={keyboardOpen}
+        focusMode={focusMode}
+        themePreference={themePreference}
+        teluguFont={teluguFont}
         onSelectBook={navigateToBook}
         onSelectView={handleSelectView}
         onOpenImport={requestOpenImport}
+        onOpenManageBooks={() => setManageBooksOpen(true)}
         onOpenSwitchBook={handleOpenSwitchBookDialog}
         onOpenOcrDrawer={() => setOcrDrawerOpen(true)}
         onToggleKeyboard={() => setKeyboardOpen((v) => !v)}
-        onOpenShortcuts={() => setShortcutsOpen(true)}
+        onToggleFocusMode={() => setFocusMode((v) => !v)}
+        onChangeTheme={setThemePreference}
+        onChangeTeluguFont={setTeluguFont}
+        onOpenShortcuts={() => {
+          setHelpCenterTopic("shortcuts");
+          setHelpCenterOpen(true);
+        }}
+        onOpenHelpCenter={() => {
+          setHelpCenterTopic("getting-started");
+          setHelpCenterOpen(true);
+        }}
       />
 
       <main id="main-workspace" className="app-main" tabIndex={-1}>
@@ -1516,7 +1874,18 @@ export function App() {
           </div>
         )}
 
-        {selectedBook && activeView !== "dictionary" && (
+        {selectedBook && activeView === "review" && !focusMode && (
+          <OnboardingWalkthrough
+            visible={onboardingVisible}
+            onDismiss={dismissOnboarding}
+            onOpenHelp={() => {
+              setHelpCenterTopic("getting-started");
+              setHelpCenterOpen(true);
+            }}
+          />
+        )}
+
+        {selectedBook && activeView !== "dictionary" && activeView !== "references" && (
           <OcrProgressStrip
             book={selectedBook}
             runs={mergedRuns}
@@ -1544,7 +1913,21 @@ export function App() {
           />
         )}
 
-        {activeView === "dictionary" ? (
+        {activeView === "references" && selectedBook ? (
+          <div className="centered-view-stage" style={{ maxInlineSize: "1480px" }}>
+            <ReferenceLibraryPanel
+              book={selectedBook}
+              returnPageNumber={selectedPageNumber}
+              onReturnToProofread={() => setActiveView("review")}
+              onOpenPageForEditing={(pageNum) => {
+                setSelectedPageNumber(pageNum);
+                setSelectedBlockId(null);
+                setActiveView("review");
+              }}
+              onStatusBanner={handleStatusBanner}
+            />
+          </div>
+        ) : activeView === "dictionary" ? (
           <div className="centered-view-stage">
             <DictionaryPanel
               initialQuery={dictionaryQuery}
@@ -1661,19 +2044,36 @@ export function App() {
               </div>
 
               <div className="subbar-right">
-                <div
-                  className="subbar-progress"
-                  title={`${approvedPagesCount} of ${selectedBook.page_count} pages approved (${approvalPercent}%)`}
-                >
-                  <span className="hint-text">
-                    <strong>{approvedPagesCount}</strong>/{selectedBook.page_count} approved ({approvalPercent}%)
-                  </span>
-                  <progress
-                    className="subbar-progress-bar"
-                    max={Math.max(selectedBook.page_count, 1)}
-                    value={approvedPagesCount}
-                    aria-label="Book approval progress"
-                  />
+                <div className="dual-progress-group" aria-label="Book OCR and Proofreading progress">
+                  <div
+                    className="dual-progress-metric"
+                    title={`OCR Processing: ${ocrCoveredPagesCount} of ${selectedBook.page_count} pages completed`}
+                  >
+                    <span>
+                      OCR Processing: <strong>{ocrCoveredPagesCount} / {selectedBook.page_count}</strong>
+                    </span>
+                    <progress
+                      className="dual-progress-bar ocr-bar"
+                      max={Math.max(selectedBook.page_count, 1)}
+                      value={ocrCoveredPagesCount}
+                      aria-label="Book OCR processing progress"
+                    />
+                  </div>
+                  <div
+                    className="dual-progress-metric"
+                    title={`Proofreading: ${approvedPagesCount} of ${selectedBook.page_count} pages approved (${approvalPercent}%)`}
+                  >
+                    <span>
+                      Proofreading: <strong>{approvedPagesCount} / {selectedBook.page_count}</strong> approved
+                      {flaggedPagesCount > 0 ? ` · ⚑ ${flaggedPagesCount} flagged` : ""}
+                    </span>
+                    <progress
+                      className="dual-progress-bar"
+                      max={Math.max(selectedBook.page_count, 1)}
+                      value={approvedPagesCount}
+                      aria-label="Book proofreading approval progress"
+                    />
+                  </div>
                 </div>
 
                 <div
@@ -1707,6 +2107,7 @@ export function App() {
                 pages={pages}
                 selectedPageNumber={selectedPageNumber}
                 pageFilter={pageFilter}
+                ocrCoverage={bookOcrCoverage}
                 onChangeFilter={setPageFilter}
                 onSelectPage={(p) => navigateToPage(p)}
                 onClose={() => setPageRailOpen(false)}
@@ -1731,6 +2132,7 @@ export function App() {
                     }
                   }}
                   onToggleAutoSync={() => setAutoSyncBlocks((v) => !v)}
+                  onOpenReprocessPage={() => setReprocessDialogOpen(true)}
                   onNavigatePage={(p) => navigateToPage(p)}
                 />
 
@@ -1743,6 +2145,15 @@ export function App() {
                   autoSync={autoSyncBlocks}
                   autoAdvance={autoAdvancePage}
                   keyboardOpen={keyboardOpen}
+                  focusMode={focusMode}
+                  initialDrafts={draftsByPageRef.current[`${review.book_id}:${review.page_number}`]}
+                  onDraftsSnapshotChange={(pageKey, snap) => {
+                    if (Object.keys(snap).length === 0) {
+                      delete draftsByPageRef.current[pageKey];
+                    } else {
+                      draftsByPageRef.current[pageKey] = snap;
+                    }
+                  }}
                   onQuickStartOcr={async () => {
                     setOcrDrawerOpen(true);
                   }}
@@ -1767,6 +2178,24 @@ export function App() {
                   onLookupWord={(word) => {
                     setQuickLookupWord(word);
                   }}
+                  onAddWordToDictionary={handleAddWordToGlobalDictionary}
+                  onOpenReferenceQuickLookup={(q) => {
+                    setReferenceDrawerQuery(q ?? "");
+                    setReferenceDrawerOpen(true);
+                  }}
+                  onOpenReprocessPage={() => setReprocessDialogOpen(true)}
+                  onCompareReprocessCandidate={(cand) => {
+                    if (selectedBookId) {
+                      void openCompareDialog(
+                        selectedBookId,
+                        review.page_number,
+                        cand.candidate_run_id,
+                      );
+                    }
+                  }}
+                  onRestorePreviousReprocess={async (cand) => {
+                    await handleDecidePageReprocess("restore_previous", cand);
+                  }}
                   onSyncToScan={() => {
                     if (selectedBlockId) {
                       triggerSync("scan", selectedBlockId);
@@ -1775,6 +2204,7 @@ export function App() {
                   onToggleAutoSync={() => setAutoSyncBlocks((v) => !v)}
                   onToggleAutoAdvance={() => setAutoAdvancePage((v) => !v)}
                   onToggleKeyboard={() => setKeyboardOpen((v) => !v)}
+                  onToggleFocusMode={() => setFocusMode((v) => !v)}
                   onSelectPrimaryRun={(runId) => setSelectedPrimaryRunId(runId)}
                   onSaveEdit={handleSaveBlockEdit}
                   onAddManualBlock={handleAddManualBlock}
@@ -1800,14 +2230,83 @@ export function App() {
         targetDescription={keyboardTargetLabel}
       />
 
-      <ImportBookDialog
+      <NewBookWizardDialog
         open={importDialogOpen}
         busy={busyUpload}
-        maxUploadMb={capabilities?.max_upload_mb}
-        maxPdfPages={capabilities?.max_pdf_pages}
+        capabilities={capabilities}
         onClose={() => setImportDialogOpen(false)}
-        onUpload={handleUpload}
+        onCreateBook={handleUpload}
       />
+
+      <ManageBooksDialog
+        open={manageBooksOpen}
+        books={books}
+        selectedBookId={selectedBookId}
+        onClose={() => setManageBooksOpen(false)}
+        onOpenNewBook={() => setImportDialogOpen(true)}
+        onSelectBook={navigateToBook}
+        onDeleteBook={handleDeleteBook}
+      />
+
+      {selectedBook && review && (
+        <ReprocessPageDialog
+          open={reprocessDialogOpen}
+          review={review}
+          calibration={calibration}
+          capabilities={capabilities}
+          busy={busyReprocessStart}
+          onClose={() => setReprocessDialogOpen(false)}
+          onSubmit={handleSubmitPageReprocess}
+        />
+      )}
+
+      <ReprocessCompareDialog
+        open={reprocessCompareOpen}
+        comparison={reprocessComparison}
+        loading={loadingComparison}
+        busyDecision={busyReprocessDecision}
+        onClose={() => setReprocessCompareOpen(false)}
+        onDecision={(decision) => handleDecidePageReprocess(decision)}
+      />
+
+      {referenceDrawerOpen && selectedBook && (
+        <div
+          className="drawer-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Quick Reference Library"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setReferenceDrawerOpen(false);
+          }}
+        >
+          <div className="reference-drawer">
+            <div className="pane-toolbar">
+              <strong>Quick Reference Library (Editing State on Page {selectedPageNumber} Preserved)</strong>
+              <button
+                type="button"
+                className="btn-compact"
+                onClick={() => setReferenceDrawerOpen(false)}
+              >
+                ✕ Return to Page {selectedPageNumber}
+              </button>
+            </div>
+            <div style={{ flex: 1, overflow: "auto", padding: "0.75rem" }}>
+              <ReferenceLibraryPanel
+                book={selectedBook}
+                initialQuery={referenceDrawerQuery}
+                compactDrawer
+                returnPageNumber={selectedPageNumber}
+                onReturnToProofread={() => setReferenceDrawerOpen(false)}
+                onOpenPageForEditing={(pageNum) => {
+                  setReferenceDrawerOpen(false);
+                  navigateToPage(pageNum);
+                }}
+                onStatusBanner={handleStatusBanner}
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       <SwitchBookDialog
         open={switchDialogState.open}
@@ -1868,7 +2367,12 @@ export function App() {
         }}
       />
 
-      <ShortcutsDialog open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      <HelpCenterDialog
+        open={helpCenterOpen}
+        initialTopic={helpCenterTopic}
+        onClose={() => setHelpCenterOpen(false)}
+        onReplayOnboarding={replayOnboarding}
+      />
 
       <ToastRegion toasts={toasts} onDismiss={dismissToast} />
     </div>

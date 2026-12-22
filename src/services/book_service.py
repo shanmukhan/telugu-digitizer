@@ -19,7 +19,7 @@ from src.common.io import sha256_bytes, sha256_file
 from src.common.logging_utils import log_event
 from src.core.config import AppSettings
 from src.core.storage import LocalFilesystemStorage
-from src.db.models import Book, BookPage, OCRRun
+from src.db.models import Book, BookPage, OCRBlock, OCRRun
 from src.pdf.rasterizer import (
     DEFAULT_MAX_RENDER_PIXELS,
     bounded_pixmap_matrix,
@@ -125,6 +125,9 @@ def import_pdf_book(
     author: str | None = None,
     publisher: str | None = None,
     publication_year: int | None = None,
+    subject: str | None = None,
+    description: str | None = None,
+    language_code: str = "te",
     orthography_profile: str = "unspecified",
     training_consent: bool = False,
 ) -> tuple[Book, bool]:
@@ -232,7 +235,9 @@ def import_pdf_book(
                 author=author.strip() if author else None,
                 publisher=publisher.strip() if publisher else None,
                 publication_year=publication_year,
-                language_code="te",
+                subject=subject.strip()[:120] if subject and subject.strip() else None,
+                description=description.strip()[:2000] if description and description.strip() else None,
+                language_code=(language_code or "te").strip()[:8] or "te",
                 orthography_profile=(orthography_profile or "unspecified").strip() or "unspecified",
                 original_filename=safe_filename,
                 source_storage_key=source_key,
@@ -339,24 +344,66 @@ def _fetch_page_kind_counts(
     return counts_by_book
 
 
-def _fetch_approved_page_counts(
+def _fetch_review_status_counts(
     db: Session,
     book_ids: list[uuid.UUID] | None = None,
-) -> dict[uuid.UUID, int]:
-    stmt = (
-        select(BookPage.book_id, func.count(BookPage.id))
-        .where(BookPage.review_status == "approved")
-        .group_by(BookPage.book_id)
+) -> dict[uuid.UUID, dict[str, int]]:
+    """Aggregate page review_status counts (approved, needs_attention, in_review) per book in 1 query."""
+    stmt = select(BookPage.book_id, BookPage.review_status, func.count(BookPage.id)).group_by(
+        BookPage.book_id,
+        BookPage.review_status,
     )
     if book_ids is not None:
         if not book_ids:
             return {}
         stmt = stmt.where(BookPage.book_id.in_(book_ids))
-    return {b_id: int(cnt) for b_id, cnt in db.execute(stmt).all()}
+    out: dict[uuid.UUID, dict[str, int]] = {}
+    for b_id, r_status, cnt in db.execute(stmt).all():
+        out.setdefault(b_id, {})[str(r_status)] = int(cnt)
+    return out
+
+
+def _fetch_ocr_covered_page_counts(
+    db: Session,
+    book_ids: list[uuid.UUID],
+    runs_by_book: dict[uuid.UUID, list[OCRRun]],
+    kind_counts_by_book: dict[uuid.UUID, dict[str, int]],
+) -> dict[uuid.UUID, int]:
+    """Count distinct scanned/mixed pages with usable OCR blocks + born-digital pages per book in 1 query."""
+    usable_run_ids: list[uuid.UUID] = []
+    for b_id in book_ids:
+        for run in runs_by_book.get(b_id, []):
+            if run.status not in ("completed", "partial"):
+                continue
+            cfg = run.config or {}
+            if cfg.get("candidate_status") in ("pending_review", "rejected", "superseded"):
+                continue
+            usable_run_ids.append(run.id)
+
+    ocred_by_book: dict[uuid.UUID, int] = {}
+    if usable_run_ids:
+        rows = db.execute(
+            select(BookPage.book_id, func.count(func.distinct(OCRBlock.book_page_id)))
+            .join(BookPage, OCRBlock.book_page_id == BookPage.id)
+            .where(
+                BookPage.book_id.in_(book_ids),
+                BookPage.page_kind != "digital_text",
+                OCRBlock.ocr_run_id.in_(usable_run_ids),
+            )
+            .group_by(BookPage.book_id)
+        ).all()
+        for b_id, cnt in rows:
+            ocred_by_book[b_id] = int(cnt)
+
+    result: dict[uuid.UUID, int] = {}
+    for b_id in book_ids:
+        digital_cnt = int(kind_counts_by_book.get(b_id, {}).get("digital_text", 0))
+        result[b_id] = ocred_by_book.get(b_id, 0) + digital_cnt
+    return result
 
 
 def list_books_with_counts(db: Session) -> list[dict[str, Any]]:
-    """Return all books along with page classification, approval counts, and live processing states."""
+    """Return all books along with page classification, OCR coverage, approval counts, and live processing states."""
     from src.services.calibration_service import derive_book_processing_state
 
     books = list(db.scalars(select(Book).order_by(Book.created_at.desc())).all())
@@ -364,20 +411,23 @@ def list_books_with_counts(db: Session) -> list[dict[str, Any]]:
         return []
     book_ids = [b.id for b in books]
     counts_by_book = _fetch_page_kind_counts(db, book_ids)
-    approved_by_book = _fetch_approved_page_counts(db, book_ids)
+    status_counts_by_book = _fetch_review_status_counts(db, book_ids)
     runs_by_book: dict[uuid.UUID, list[OCRRun]] = {}
     for run in db.scalars(select(OCRRun).where(OCRRun.book_id.in_(book_ids)).order_by(OCRRun.created_at.desc())).all():
         runs_by_book.setdefault(run.book_id, []).append(run)
+    ocr_covered_by_book = _fetch_ocr_covered_page_counts(db, book_ids, runs_by_book, counts_by_book)
     return [
         _serialize_book_summary_from_counts(
             book,
             counts_by_book.get(book.id, {}),
-            approved_pages_count=approved_by_book.get(book.id, 0),
+            approved_pages_count=status_counts_by_book.get(book.id, {}).get("approved", 0),
+            flagged_pages_count=status_counts_by_book.get(book.id, {}).get("needs_attention", 0),
+            ocr_covered_pages_count=min(book.page_count, ocr_covered_by_book.get(book.id, 0)),
             effective_state=derive_book_processing_state(
                 db,
                 book,
                 runs=runs_by_book.get(book.id, []),
-                approved_pages_count=approved_by_book.get(book.id, 0),
+                approved_pages_count=status_counts_by_book.get(book.id, {}).get("approved", 0),
             ),
         )
         for book in books
@@ -392,15 +442,25 @@ def get_book_with_counts(db: Session, book_id: uuid.UUID) -> dict[str, Any]:
     if book is None:
         raise AppError("BOOK_NOT_FOUND", f"Book {book_id} not found.", status_code=404)
     counts_by_book = _fetch_page_kind_counts(db, [book.id])
-    approved_by_book = _fetch_approved_page_counts(db, [book.id])
+    status_counts_by_book = _fetch_review_status_counts(db, [book.id])
+    runs = list(
+        db.scalars(select(OCRRun).where(OCRRun.book_id == book.id).order_by(OCRRun.created_at.desc())).all()
+    )
+    ocr_covered_by_book = _fetch_ocr_covered_page_counts(
+        db, [book.id], {book.id: runs}, counts_by_book
+    )
+    approved_cnt = status_counts_by_book.get(book.id, {}).get("approved", 0)
     return _serialize_book_summary_from_counts(
         book,
         counts_by_book.get(book.id, {}),
-        approved_pages_count=approved_by_book.get(book.id, 0),
+        approved_pages_count=approved_cnt,
+        flagged_pages_count=status_counts_by_book.get(book.id, {}).get("needs_attention", 0),
+        ocr_covered_pages_count=min(book.page_count, ocr_covered_by_book.get(book.id, 0)),
         effective_state=derive_book_processing_state(
             db,
             book,
-            approved_pages_count=approved_by_book.get(book.id, 0),
+            runs=runs,
+            approved_pages_count=approved_cnt,
         ),
     )
 
@@ -410,6 +470,8 @@ def _serialize_book_summary_from_counts(
     kind_counts: dict[str, int],
     *,
     approved_pages_count: int = 0,
+    flagged_pages_count: int = 0,
+    ocr_covered_pages_count: int = 0,
     effective_state: str | None = None,
 ) -> dict[str, Any]:
     return {
@@ -418,6 +480,8 @@ def _serialize_book_summary_from_counts(
         "author": book.author,
         "publisher": book.publisher,
         "publication_year": book.publication_year,
+        "subject": book.subject,
+        "description": book.description,
         "language_code": book.language_code,
         "orthography_profile": book.orthography_profile,
         "original_filename": book.original_filename,
@@ -431,6 +495,8 @@ def _serialize_book_summary_from_counts(
         "calibration_end_page": book.calibration_end_page,
         "calibration_completed_at": book.calibration_completed_at,
         "approved_pages_count": approved_pages_count,
+        "flagged_pages_count": flagged_pages_count,
+        "ocr_covered_pages_count": ocr_covered_pages_count,
         "created_at": book.created_at,
         "updated_at": book.updated_at,
         "scanned_pages_count": int(kind_counts.get("scanned_image", 0)),

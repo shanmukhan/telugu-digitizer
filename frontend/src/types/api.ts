@@ -38,6 +38,8 @@ export interface BookSummary {
   author: string | null;
   publisher: string | null;
   publication_year: number | null;
+  subject?: string | null;
+  description?: string | null;
   language_code: string;
   orthography_profile: string;
   original_filename: string;
@@ -51,6 +53,8 @@ export interface BookSummary {
   calibration_end_page?: number | null;
   calibration_completed_at?: string | null;
   approved_pages_count?: number;
+  flagged_pages_count?: number;
+  ocr_covered_pages_count?: number;
   created_at: string;
   updated_at: string;
   scanned_pages_count: number;
@@ -307,6 +311,18 @@ export interface ReviewBlock {
   edit_history: ReviewEditHistoryItem[];
 }
 
+export interface PageReprocessCandidateSummary {
+  candidate_run_id: string;
+  engine: string | null;
+  model_id: string | null;
+  run_status: string;
+  candidate_status: "pending_review" | "accepted" | "rejected" | "superseded" | string;
+  previous_primary_run_id: string | null;
+  created_at: string;
+  completed_at: string | null;
+  error_summary: string | null;
+}
+
 export interface PageReviewPayload {
   book_id: string;
   book_title: string;
@@ -326,6 +342,7 @@ export interface PageReviewPayload {
   comparator_run_id: string | null;
   comparator_engine: string | null;
   blocks: ReviewBlock[];
+  page_reprocess_candidates?: PageReprocessCandidateSummary[];
 }
 
 export interface BlockEditResult {
@@ -508,4 +525,146 @@ export interface CustomDictionaryWordRecord {
   notes: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface ReferenceSnippetItem {
+  block_index: number;
+  raw_text: string;
+  corrected_text: string;
+  source: "correction" | "rule" | "approved_text" | string;
+}
+
+export interface ReferencePageSummaryItem {
+  page_id: string;
+  page_number: number;
+  page_kind: string;
+  review_status: "not_started" | "in_review" | "approved" | "needs_attention";
+  is_approved: boolean;
+  edited_blocks_count: number;
+  approved_blocks_count: number;
+  learned_rules_count: number;
+  training_crops_count: number;
+  has_training_samples: boolean;
+  correction_types: string[];
+  matched_snippets: ReferenceSnippetItem[];
+  last_edited_at: string | null;
+}
+
+export interface ReferenceLibraryResponse {
+  book_id: string;
+  book_title: string;
+  total_count: number;
+  approved_pages_count: number;
+  corrected_pages_count: number;
+  pages_with_rules_count: number;
+  pages_with_training_samples_count: number;
+  items: ReferencePageSummaryItem[];
+}
+
+export interface ReferenceBlockItem {
+  block_id: string;
+  block_index: number;
+  block_role: BlockRole;
+  raw_text: string;
+  current_text: string;
+  is_edited: boolean;
+  latest_action: string | null;
+  confidence: number | null;
+  auto_applied_flag: boolean;
+  auto_applied_rules: AutoAppliedRuleItem[];
+  has_training_sample: boolean;
+  edit_history: ReviewEditHistoryItem[];
+}
+
+export interface ReferencePageDetailResponse {
+  book_id: string;
+  book_title: string;
+  page_id: string;
+  page_number: number;
+  page_count: number;
+  page_kind: string;
+  width_px: number | null;
+  height_px: number | null;
+  review_status: "not_started" | "in_review" | "approved" | "needs_attention";
+  primary_run_id: string | null;
+  primary_engine: string | null;
+  primary_model_id: string | null;
+  digital_text_content: string | null;
+  edited_blocks_count: number;
+  training_crops_count: number;
+  has_training_samples: boolean;
+  blocks: ReferenceBlockItem[];
+  learned_rules: CorrectionMemoryRecord[];
+}
+
+export interface PageReprocessLearningContext {
+  approved_reference_pages_count: number;
+  active_book_rules_count: number;
+  book_vocab_size: number;
+  recurring_char_patterns_count: number;
+  apply_book_rules: boolean;
+  use_book_vocab_context: boolean;
+  apply_char_patterns: boolean;
+}
+
+export interface PageReprocessStartResponse {
+  candidate_run_id: string;
+  job_id: string;
+  book_id: string;
+  page_number: number;
+  engine: string | null;
+  model_id: string | null;
+  status: string;
+  candidate_status: string;
+  previous_primary_run_id: string | null;
+  learning_context: PageReprocessLearningContext;
+}
+
+export interface PageReprocessLineDiffItem {
+  line_number: number;
+  previous_raw_text: string | null;
+  previous_current_text: string | null;
+  candidate_raw_text: string | null;
+  candidate_text: string | null;
+  changed: boolean;
+  applied_rules: AutoAppliedRuleItem[];
+}
+
+export interface PageReprocessCompareResponse {
+  book_id: string;
+  page_number: number;
+  page_review_status: "not_started" | "in_review" | "approved" | "needs_attention";
+  is_page_approved: boolean;
+  has_manual_edits: boolean;
+  candidate_run_id: string;
+  candidate_status: string;
+  run_status: string;
+  error_summary: string | null;
+  candidate_engine: string | null;
+  candidate_model_id: string | null;
+  previous_primary_run_id: string | null;
+  previous_engine: string | null;
+  previous_raw_text: string;
+  previous_current_text: string;
+  candidate_raw_text: string;
+  candidate_learned_text: string;
+  applied_rules_count: number;
+  applied_rules: AutoAppliedRuleItem[];
+  previous_line_count: number;
+  candidate_line_count: number;
+  changed_lines_count: number;
+  text_changed_vs_current: boolean;
+  text_changed_vs_previous_raw: boolean;
+  line_diffs: PageReprocessLineDiffItem[];
+  config: Record<string, unknown>;
+}
+
+export interface PageReprocessDecisionResponse {
+  book_id: string;
+  page_number: number;
+  candidate_run_id: string;
+  decision: "accept" | "reject" | "restore_previous";
+  candidate_status: string;
+  active_run_id: string | null;
+  page_review_status: "not_started" | "in_review" | "approved" | "needs_attention";
 }

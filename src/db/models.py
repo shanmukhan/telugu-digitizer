@@ -41,6 +41,8 @@ class Book(Base):
     author: Mapped[str | None] = mapped_column(Text, nullable=True)
     publisher: Mapped[str | None] = mapped_column(Text, nullable=True)
     publication_year: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    subject: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
     language_code: Mapped[str] = mapped_column(String(8), nullable=False, default="te")
     orthography_profile: Mapped[str] = mapped_column(
         String(80), nullable=False, default="unspecified"

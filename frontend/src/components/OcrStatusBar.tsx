@@ -13,6 +13,7 @@ import {
   formatEngineLabel,
 } from "../utils/formatters";
 import { CalibrationSetupPanel } from "./CalibrationSetupPanel";
+import { HelpTip } from "./HelpTip";
 
 export function mergeBookRunsWithLiveStatuses(
   runs: BookOCRRunSummary[],
@@ -146,7 +147,7 @@ interface OcrProgressStripProps {
   runs: BookOCRRunSummary[];
   pages: PageSummary[];
   calibration?: BookCalibrationStatus | null;
-  activeView: "review" | "memory" | "export";
+  activeView: "review" | "references" | "memory" | "export";
   /** When true, hide the static green Ready banner once the entire book is OCR'd to maximize workspace height. */
   hideWhenReady?: boolean;
   onQuickStartSample: () => Promise<void>;
@@ -438,11 +439,16 @@ export function OcrProgressStrip({
                 <button
                   type="button"
                   className="btn-compact"
-                  title="Run fast Tesseract 5 Telugu draft with learned calibration corrections"
+                  title="Run fast Tesseract 5 Telugu OCR draft on remaining pages with learned book corrections (faster than PaddleOCR; runs in parallel)"
                   onClick={() => void onProcessRemainingWithCalibration(true)}
                 >
                   ⚡ Fast Draft ({remRange})
                 </button>
+                <HelpTip
+                  title="Fast Draft"
+                  description="Runs Tesseract 5 Telugu on the remaining pages for a quick draft (~0.5s/page) while still applying your approved book rules."
+                  whenToUse="Use when you want fast preliminary text across a large book before running slower high-accuracy PaddleOCR."
+                />
               </>
             ) : (
               onContinueRemaining &&
@@ -464,14 +470,22 @@ export function OcrProgressStrip({
               )
             )}
             {onReapplyCalibrationRules && (
-              <button
-                type="button"
-                className="btn-compact"
-                title="Safely apply all learned word & pattern rules to already-OCR'd unreviewed pages without touching approved pages"
-                onClick={() => void onReapplyCalibrationRules()}
-              >
-                ✨ Re-apply Rules to Unreviewed
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="btn-compact"
+                  title="Safely apply all learned word & pattern rules to already-OCR'd unreviewed pages without touching approved pages"
+                  onClick={() => void onReapplyCalibrationRules()}
+                >
+                  ✨ Re-apply Rules to Unreviewed
+                </button>
+                <HelpTip
+                  title="Re-apply Rules to Unreviewed"
+                  description="Applies your current book-only approved word and character pattern rules to already-OCR'd pages that have not been manually edited or approved."
+                  whenToUse="Use after approving new calibration pages or updating rules in Learning & Memory."
+                  warning="Approved pages and manually edited lines are strictly untouched."
+                />
+              </>
             )}
             {onOpenOcrDrawer && (
               <button type="button" className="btn-compact" onClick={onOpenOcrDrawer}>
@@ -551,14 +565,22 @@ export function OcrProgressStrip({
               </button>
             )}
             {onReapplyCalibrationRules && (
-              <button
-                type="button"
-                className="btn-compact"
-                title="Safely apply all learned word & pattern rules to already-OCR'd unreviewed pages without touching approved pages"
-                onClick={() => void onReapplyCalibrationRules()}
-              >
-                ✨ Re-apply Rules to Unreviewed
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="btn-compact"
+                  title="Safely apply all learned word & pattern rules to already-OCR'd unreviewed pages without touching approved pages"
+                  onClick={() => void onReapplyCalibrationRules()}
+                >
+                  ✨ Re-apply Rules to Unreviewed
+                </button>
+                <HelpTip
+                  title="Re-apply Rules to Unreviewed"
+                  description="Applies your current book-only approved word and character pattern rules to already-OCR'd pages that have not been manually edited or approved."
+                  whenToUse="Use after approving new calibration pages or updating rules in Learning & Memory."
+                  warning="Approved pages and manually edited lines are strictly untouched."
+                />
+              </>
             )}
             {onOpenOcrDrawer && (
               <button type="button" className="btn-compact" onClick={onOpenOcrDrawer}>

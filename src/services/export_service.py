@@ -37,6 +37,7 @@ from src.db.models import (
     ReviewEdit,
 )
 from src.evaluation.metrics import normalize_nfc
+from src.services.ocr_service import is_hidden_candidate_run
 
 LOGGER = logging.getLogger("telugu_digitizer.services.export")
 
@@ -143,13 +144,17 @@ def _list_ranked_usable_ocr_runs(
     book_id: uuid.UUID,
 ) -> list[OCRRun]:
     """Return all completed/partial OCR runs for a book ordered from highest to lowest priority."""
-    rows = db.execute(
-        select(OCRRun, ModelRegistry, ProcessingJob)
-        .outerjoin(ModelRegistry, OCRRun.model_registry_id == ModelRegistry.id)
-        .outerjoin(ProcessingJob, OCRRun.processing_job_id == ProcessingJob.id)
-        .where(OCRRun.book_id == book_id, OCRRun.status.in_(["completed", "partial"]))
-        .order_by(OCRRun.created_at.desc())
-    ).all()
+    rows = [
+        row
+        for row in db.execute(
+            select(OCRRun, ModelRegistry, ProcessingJob)
+            .outerjoin(ModelRegistry, OCRRun.model_registry_id == ModelRegistry.id)
+            .outerjoin(ProcessingJob, OCRRun.processing_job_id == ProcessingJob.id)
+            .where(OCRRun.book_id == book_id, OCRRun.status.in_(["completed", "partial"]))
+            .order_by(OCRRun.created_at.desc())
+        ).all()
+        if not is_hidden_candidate_run(row[0].config)
+    ]
     if not rows:
         return []
     ranked = sorted(
@@ -220,6 +225,7 @@ def _collect_export_pages(
     selected_run = candidate_runs[0] if candidate_runs else None
     candidate_run_ids = [r.id for r in candidate_runs]
     run_priority = {r.id: idx for idx, r in enumerate(candidate_runs)}
+    run_by_id = {r.id: r for r in candidate_runs}
     version_row = (
         db.scalars(
             select(DocumentTextVersion)
@@ -302,8 +308,18 @@ def _collect_export_pages(
             blocks_by_page[page_id] = next(iter(per_run.values()))
             continue
 
-        def _page_run_sort_key(item: tuple[uuid.UUID, list[tuple[uuid.UUID, uuid.UUID, str, str]]]) -> tuple[int, int, int, int]:
+        def _page_run_sort_key(
+            item: tuple[uuid.UUID, list[tuple[uuid.UUID, uuid.UUID, str, str]]]
+        ) -> tuple[int, str, int, int, int, int]:
             rid, blks = item
+            run_obj = run_by_id.get(rid)
+            rcfg = (run_obj.config or {}) if run_obj is not None else {}
+            is_accepted_reprocess = (
+                1
+                if (rcfg.get("run_phase") == "page_reprocess" and rcfg.get("candidate_status") == "accepted")
+                else 0
+            )
+            accepted_at = str(rcfg.get("accepted_at") or "") if is_accepted_reprocess else ""
             if text_version != "raw_ocr":
                 human_hits = sum(
                     1
@@ -317,8 +333,15 @@ def _collect_export_pages(
             else:
                 human_hits = 0
                 auto_hits = 0
-            # Prefer runs with human-approved/edited blocks strictly over unreviewed auto_applied blocks.
-            return (1 if human_hits > 0 else 0, human_hits, auto_hits, -run_priority.get(rid, 9999))
+            # Prioritize accepted single-page reprocess runs for THIS page, then human-approved/edited runs.
+            return (
+                is_accepted_reprocess,
+                accepted_at,
+                1 if human_hits > 0 else 0,
+                human_hits,
+                auto_hits,
+                -run_priority.get(rid, 9999),
+            )
 
         _best_rid, best_blocks = max(per_run.items(), key=_page_run_sort_key)
         blocks_by_page[page_id] = best_blocks

@@ -49,6 +49,13 @@ ENGINE_ALIASES: dict[str, str] = {
 ALLOWED_PREPROCESSING_PROFILES = {"none", "deskew", "contrast_clahe", "textured_bold"}
 
 
+def is_hidden_candidate_run(cfg: dict[str, Any] | None) -> bool:
+    """Return True when an OCRRun config marks a non-active single-page reprocess candidate."""
+    if not isinstance(cfg, dict):
+        return False
+    return cfg.get("candidate_status") in ("pending_review", "rejected", "superseded")
+
+
 def _peak_rss_mb() -> float:
     raw = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     divisor = 1024.0 * 1024.0 if sys.platform == "darwin" else 1024.0
@@ -581,6 +588,9 @@ class OCRJobExecutor:
             tesseract_psm = int(cfg.get("tesseract_psm") if cfg.get("tesseract_psm") is not None else 6)
             include_digital = bool(cfg.get("include_digital_text_pages", False))
             run_phase = str(cfg.get("run_phase") or "")
+            apply_book_rules = bool(cfg.get("apply_book_rules", True))
+            use_book_vocab_context = bool(cfg.get("use_book_vocab_context", True))
+            apply_char_patterns = bool(cfg.get("apply_char_patterns", True))
             apply_calibration_cfg = cfg.get("apply_calibration_corrections")
             apply_calibration_explicit = bool(cfg.get("apply_calibration_explicit", False))
             apply_calibration_disabled = apply_calibration_explicit and (apply_calibration_cfg is False)
@@ -820,6 +830,9 @@ class OCRJobExecutor:
                                     blocks=created_blocks,
                                     lexicon_path=self.settings.lexicon_path,
                                     learning_context=cached_learning_ctx,
+                                    apply_book_rules=apply_book_rules,
+                                    use_book_vocab_context=use_book_vocab_context,
+                                    apply_char_patterns=apply_char_patterns,
                                 )
 
                         completed_pages += 1
@@ -889,8 +902,9 @@ class OCRJobExecutor:
                 job.error_details = {"failed_pages": failed_errors}
 
             # Advance book processing_state cleanly when a calibration or remaining-pages run finishes.
+            # Never mutate book-level processing_state for an isolated single-page reprocess candidate.
             book_row = db.get(Book, ocr_run.book_id) if ocr_run is not None else None
-            if book_row is not None and final_status in ("completed", "partial"):
+            if book_row is not None and run_phase != "page_reprocess" and final_status in ("completed", "partial"):
                 if run_phase == "calibration":
                     book_row.processing_state = "calibration_review"
                 elif run_phase == "remaining":

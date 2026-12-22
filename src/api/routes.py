@@ -72,10 +72,18 @@ from src.api.schemas import (
     PageBatchSaveRequest,
     PageBatchSaveResponse,
     PageOCRResponse,
+    PageReprocessCompareResponse,
+    PageReprocessDecisionRequest,
+    PageReprocessDecisionResponse,
+    PageReprocessRequest,
+    PageReprocessStartResponse,
     PageReviewResponse,
     PageReviewStatusRequest,
     PageReviewStatusResponse,
     PageSummaryResponse,
+    PromoteReferenceCorrectionRequest,
+    ReferenceLibraryResponse,
+    ReferencePageDetailResponse,
     TrainingDatasetExportRequest,
     TrainingDatasetExportResponse,
     TrainingDatasetSummaryResponse,
@@ -132,6 +140,16 @@ from src.services.ocr_service import (
     create_or_reuse_ocr_runs,
     inspect_host_ocr_capabilities,
     resume_ocr_run,
+)
+from src.services.reference_service import (
+    get_book_reference_page_detail,
+    list_book_reference_pages,
+    promote_reference_correction,
+)
+from src.services.reprocess_service import (
+    compare_page_reprocess_candidate,
+    decide_page_reprocess_candidate,
+    start_page_reprocess,
 )
 from src.services.review_service import (
     batch_save_and_approve_page,
@@ -265,6 +283,9 @@ async def upload_book(
     author: str | None = Form(default=None),
     publisher: str | None = Form(default=None),
     publication_year: int | None = Form(default=None),
+    subject: str | None = Form(default=None),
+    description: str | None = Form(default=None),
+    language_code: str = Form(default="te"),
     orthography_profile: str = Form(default="unspecified"),
     training_consent: bool = Form(default=False),
 ) -> BookUploadResponse:
@@ -319,6 +340,9 @@ async def upload_book(
             author=author,
             publisher=publisher,
             publication_year=publication_year,
+            subject=subject,
+            description=description,
+            language_code=language_code,
             orthography_profile=orthography_profile,
             training_consent=training_consent,
         )
@@ -975,6 +999,140 @@ def patch_page_review_status(
         primary_run_id=payload.primary_run_id,
     )
     return PageReviewStatusResponse(**result)
+
+
+@router.get("/books/{book_id}/references", response_model=ReferenceLibraryResponse)
+def get_book_references(
+    book_id: uuid.UUID,
+    db: Annotated[Session, Depends(get_db)],
+    q: str | None = None,
+    status_filter: str = "all",
+    correction_type: str | None = None,
+    page_number: int | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> ReferenceLibraryResponse:
+    result = list_book_reference_pages(
+        db=db,
+        book_id=book_id,
+        query=q,
+        status_filter=status_filter,
+        correction_type=correction_type,
+        page_number=page_number,
+        limit=limit,
+        offset=offset,
+    )
+    return ReferenceLibraryResponse(**result)
+
+
+@router.get("/books/{book_id}/references/{page_number}", response_model=ReferencePageDetailResponse)
+def get_book_reference_page(
+    book_id: uuid.UUID,
+    page_number: int,
+    db: Annotated[Session, Depends(get_db)],
+) -> ReferencePageDetailResponse:
+    result = get_book_reference_page_detail(
+        db=db,
+        book_id=book_id,
+        page_number=page_number,
+    )
+    return ReferencePageDetailResponse(**result)
+
+
+@router.post(
+    "/books/{book_id}/references/promote",
+    response_model=CorrectionMemoryRecord,
+    status_code=status.HTTP_201_CREATED,
+)
+def post_promote_reference_correction(
+    book_id: uuid.UUID,
+    payload: PromoteReferenceCorrectionRequest,
+    db: Annotated[Session, Depends(get_db)],
+) -> CorrectionMemoryRecord:
+    result = promote_reference_correction(
+        db=db,
+        book_id=book_id,
+        incorrect_text=payload.incorrect_text,
+        corrected_text=payload.corrected_text,
+        left_context=payload.left_context,
+        right_context=payload.right_context,
+        scope=payload.scope,
+        correction_type=payload.correction_type,
+        source_page_number=payload.source_page_number,
+        source_ocr_block_id=payload.source_ocr_block_id,
+    )
+    return CorrectionMemoryRecord(**result)
+
+
+@router.post(
+    "/books/{book_id}/pages/{page_number}/reprocess",
+    response_model=PageReprocessStartResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def post_reprocess_page(
+    book_id: uuid.UUID,
+    page_number: int,
+    payload: PageReprocessRequest,
+    db: Annotated[Session, Depends(get_db)],
+    executor: Annotated[OCRJobExecutor, Depends(get_executor)],
+    settings: Annotated[AppSettings, Depends(get_settings)],
+) -> PageReprocessStartResponse:
+    result = start_page_reprocess(
+        db=db,
+        executor=executor,
+        settings=settings,
+        book_id=book_id,
+        page_number=page_number,
+        engine=payload.engine,
+        render_dpi=payload.render_dpi,
+        preprocessing_profile=payload.preprocessing_profile,
+        tesseract_psm=payload.tesseract_psm,
+        apply_book_rules=payload.apply_book_rules,
+        use_book_vocab_context=payload.use_book_vocab_context,
+        apply_char_patterns=payload.apply_char_patterns,
+    )
+    return PageReprocessStartResponse(**result)
+
+
+@router.get(
+    "/books/{book_id}/pages/{page_number}/reprocess/{candidate_run_id}/compare",
+    response_model=PageReprocessCompareResponse,
+)
+def get_reprocess_page_compare(
+    book_id: uuid.UUID,
+    page_number: int,
+    candidate_run_id: uuid.UUID,
+    db: Annotated[Session, Depends(get_db)],
+) -> PageReprocessCompareResponse:
+    result = compare_page_reprocess_candidate(
+        db=db,
+        book_id=book_id,
+        page_number=page_number,
+        candidate_run_id=candidate_run_id,
+    )
+    return PageReprocessCompareResponse(**result)
+
+
+@router.post(
+    "/books/{book_id}/pages/{page_number}/reprocess/{candidate_run_id}/decision",
+    response_model=PageReprocessDecisionResponse,
+)
+def post_reprocess_page_decision(
+    book_id: uuid.UUID,
+    page_number: int,
+    candidate_run_id: uuid.UUID,
+    payload: PageReprocessDecisionRequest,
+    db: Annotated[Session, Depends(get_db)],
+) -> PageReprocessDecisionResponse:
+    result = decide_page_reprocess_candidate(
+        db=db,
+        book_id=book_id,
+        page_number=page_number,
+        candidate_run_id=candidate_run_id,
+        decision=payload.decision,
+        keep_page_approved=payload.keep_page_approved,
+    )
+    return PageReprocessDecisionResponse(**result)
 
 
 def _serialize_correction_record(
